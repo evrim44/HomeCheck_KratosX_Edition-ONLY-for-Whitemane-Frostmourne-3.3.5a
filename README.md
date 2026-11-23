@@ -1,4 +1,4 @@
-# HomeCheck_KratosX_Edition !!ONLY for Whitemane Frostmourne-3.3.5a!!
+# HomeCheck KratosX Edition !!ONLY for Whitemane Frostmourne-3.3.5a!!
 > [!WARNING]
 > **PLEASE NOTE:** This specific addon version only works on Whitemane Frostmourne WOTLK 3.3.5a. 
 > 
