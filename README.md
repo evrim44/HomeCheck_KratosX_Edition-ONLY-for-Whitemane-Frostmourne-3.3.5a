@@ -57,7 +57,12 @@ Welcome to the **KratosX Edition** of HomeCheck. This version introduces crucial
 # 8. Visual changes
 <img width="869" height="586" alt="2" src="https://github.com/user-attachments/assets/dda41ede-03a3-4730-afea-c4e75ac9566a" />
 
+- Active effect display: shows how long a spell is still active on top of its cooldown bar
+<img width="1479" height="857" alt="WoWScrnShot_120226_030547" src="https://github.com/user-attachments/assets/782f27fb-5602-435d-83b6-cf6045ac6e23" />
 
+# 9. Commands
+- /homecheck
+- /hcreset (reset all bars if they did not reset)
 
 ---
 
