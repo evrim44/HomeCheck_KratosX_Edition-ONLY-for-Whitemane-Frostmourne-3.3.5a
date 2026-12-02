@@ -2,6 +2,7 @@ HomeCheck.spells = {
     -- Unbreakable Armor
     [51271] = {
         cd = 60,
+        duration = 20, -- seconds the effect stays active
         class = "DEATHKNIGHT",
         talentTab = 2,
         talentIndex = 24,
@@ -10,6 +11,7 @@ HomeCheck.spells = {
     -- PS
     [33206] = {
         cd = 180,
+        duration = 8, -- seconds the effect stays active
         class = "PRIEST",
         talentTab = 1,
         talentIndex = 25
@@ -17,6 +19,7 @@ HomeCheck.spells = {
     -- Shield Block
     [2565] = {
         cd = 40,
+        duration = 10, -- seconds the effect stays active
         class = "WARRIOR",
         tanksonly = true
     },
@@ -25,9 +28,20 @@ HomeCheck.spells = {
         cd = 300,
         class = "MAGE",
     },
+    -- Divine Guardian (Protection talent: when Divine Sacrifice is used, the raid takes
+    -- 20% less damage for 6 sec; shares the Divine Sacrifice cooldown)
+    [53530] = {
+        cd = 120,
+        duration = 6, -- seconds the effect stays active
+        class = "PALADIN",
+        talentTab = 2,
+        talentIndex = 9,
+        notarget = true
+    },
     -- DSac
     [64205] = {
         cd = 120,
+        duration = 10, -- seconds the effect stays active
         class = "PALADIN",
         talentTab = 2,
         talentIndex = 6,
@@ -36,6 +50,7 @@ HomeCheck.spells = {
     -- GS
     [47788] = {
         cd = 70,
+        duration = 10, -- seconds the effect stays active
         class = "PRIEST",
         talentTab = 2,
         talentIndex = 27
@@ -43,11 +58,13 @@ HomeCheck.spells = {
     -- Hand of Sacrifice
     [6940] = {
         cd = 120,
+        duration = 12, -- seconds the effect stays active
         class = "PALADIN"
     },
     -- HoF
     [1044] = {
         cd = 25,
+        duration = 6, -- seconds the effect stays active
         class = "PALADIN"
     },
     -- Starfall
@@ -66,6 +83,7 @@ HomeCheck.spells = {
     -- Innervate
     [29166] = {
         cd = 180,
+        duration = 10, -- seconds the effect stays active
         class = "DRUID"
     },
     -- Misdirection initial cast
@@ -97,23 +115,29 @@ HomeCheck.spells = {
     -- Divine Shield
     [642] = {
         cd = 300,
+        duration = 12, -- seconds the effect stays active
         class = "PALADIN",
         tanksonly = true
     },
     -- HoP
     [10278] = {
         cd = 300,
+        duration = 10, -- seconds the effect stays active
         class = "PALADIN"
     },
     -- Divine Protection
     [498] = {
         cd = 180,
+        duration = 12, -- seconds the effect stays active
         class = "PALADIN",
         tanksonly = true
     },
     -- Lay on Hands
     [48788] = {
         cd = 1200,
+        duration = 15, -- Improved Lay on Hands: target takes less physical damage for 15 sec
+        activeTalent = {1, 8}, -- only shown for paladins with Improved Lay on Hands
+        activeAuraSpell = 20235, -- the buff carries the talent's name
         class = "PALADIN",
         improvedloh = true
     },
@@ -133,6 +157,7 @@ HomeCheck.spells = {
     -- Aura Mastery
     [31821] = {
         cd = 120,
+        duration = 6, -- seconds the effect stays active
         class = "PALADIN",
         talentTab = 1,
         talentIndex = 6,
@@ -146,12 +171,14 @@ HomeCheck.spells = {
     -- Hymn of Hope
     [64901] = {
         cd = 360,
+        duration = 8, -- seconds the effect stays active
         class = "PRIEST",
         notarget = true
     },
     -- Divine Hymn
     [64843] = {
         cd = 480,
+        duration = 8, -- seconds the effect stays active
         class = "PRIEST",
         notarget = true
     },
@@ -185,6 +212,7 @@ HomeCheck.spells = {
     -- Vampiric Blood
     [55233] = {
         cd = 60,
+        duration = 10, -- seconds the effect stays active
         class = "DEATHKNIGHT",
         talentTab = 1,
         talentIndex = 23,
@@ -193,39 +221,46 @@ HomeCheck.spells = {
     -- Icebound Fortitude
     [48792] = {
         cd = 120,
+        duration = 12, -- seconds the effect stays active
         class = "DEATHKNIGHT",
         tanksonly = true
     },
     -- Anti-Magic Shell
     [48707] = {
         cd = 45,
+        duration = 5, -- seconds the effect stays active
         class = "DEATHKNIGHT",
         tanksonly = true
     },
     -- Blood Armor (4T10)
     [70654] = {
         cd = 60,
+        duration = 10, -- seconds the effect stays active
         class = "DEATHKNIGHT"
     },
     -- Aegis of Dalaran (normal)
     [71635] = {
         cd = 60,
+        duration = 10, -- seconds the effect stays active
         parent = 71638
     },
     -- Aegis of Dalaran (heroic)
     [71638] = {
         cd = 60,
+        duration = 10, -- seconds the effect stays active
         trinket = {50361, 50364}
     },
     -- Army of the Dead
     [42650] = {
         cd = 600,
+        duration = 4, -- channel time: the death knight takes reduced damage while channeling
         class = "DEATHKNIGHT",
         notarget = true
     },
     -- Mark of Blood
     [49005] = {
         cd = 180,
+        duration = 20, -- seconds the effect stays active
         class = "DEATHKNIGHT",
         talentTab = 1,
         talentIndex = 15
@@ -239,6 +274,7 @@ HomeCheck.spells = {
     -- Hand of Salvation
     [1038] = {
         cd = 120,
+        duration = 10, -- seconds the effect stays active
         class = "PALADIN"
     },
     -- Ardent Defender
@@ -251,18 +287,21 @@ HomeCheck.spells = {
     -- Stoneform
     [20594] = {
         cd = 120,
+        duration = 8, -- seconds the effect stays active
         race = "Dwarf",
         tanksonly = true
     },
     -- Shield Wall
     [871] = {
         cd = 300,
+        duration = 12, -- seconds the effect stays active
         class = "WARRIOR",
         tanksonly = true
     },
     -- Last Stand
     [12975] = {
         cd = 180,
+        duration = 20, -- seconds the effect stays active
         class = "WARRIOR",
         talentTab = 3,
         talentIndex = 6,
@@ -271,18 +310,21 @@ HomeCheck.spells = {
     -- Enraged Regeneration
     [55694] = {
         cd = 180,
+        duration = 10, -- seconds the effect stays active
         class = "WARRIOR",
         tanksonly = true
     },
     -- Barkskin
     [22812] = {
         cd = 60,
+        duration = 12, -- seconds the effect stays active
         class = "DRUID",
         tanksonly = true
     },
     -- Survival Instincts
     [61336] = {
         cd = 180,
+        duration = 20, -- seconds the effect stays active
         class = "DRUID",
         talentTab = 2,
         talentIndex = 7,
@@ -298,18 +340,21 @@ HomeCheck.spells = {
     -- Tranquility
     [48447] = {
         cd = 480,
+        duration = 8, -- seconds the effect stays active
         class = "DRUID",
         notarget = true
     },
     -- Frenzied Regeneration
     [22842] = {
         cd = 180,
+        duration = 10, -- seconds the effect stays active
         class = "DRUID",
         tanksonly = true
     },
     -- Dispersion
     [47585] = {
         cd = 120,
+        duration = 6, -- seconds the effect stays active
         class = "PRIEST",
         talentTab = 3,
         talentIndex = 27
@@ -317,6 +362,7 @@ HomeCheck.spells = {
     -- Ice Block
     [45438] = {
         cd = 300,
+        duration = 10, -- seconds the effect stays active
         class = "MAGE"
     },
     -- Every Man for Himself
@@ -384,6 +430,8 @@ HomeCheck.spells = {
     -- Repentance
     [20066] = {
         cd = 60,
+        duration = 60, -- incapacitate on NPCs, ends early on damage
+        pvpDuration = 6, -- only 6 sec on players
         class = "PALADIN",
         talentTab = 3,
         talentIndex = 18
@@ -396,6 +444,7 @@ HomeCheck.spells = {
     -- Hammer of Justice
     [10308] = {
         cd = 60,
+        duration = 6, -- stun on the target
         class = "PALADIN"
     },
     -- Petrified Twilight Scale (normal)

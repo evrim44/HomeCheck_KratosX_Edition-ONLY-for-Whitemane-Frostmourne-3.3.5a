@@ -46,6 +46,9 @@ HomeCheck.defaults = {
             inherit = 1,
             rangeDimout = true,
             rangeUngroup = true,
+            rangeLimit = 80, -- yards; 80 = farthest LibRangeCheck can measure (original behaviour)
+            activeStyle = "off", -- active effect display: off / spiral / strip / both
+            activeNumber = false, -- remaining active seconds on the icon
             invertColors = false,
             -- Title bar settings (per-group, not inherited)
             showTitleBar = true,
@@ -60,6 +63,14 @@ HomeCheck.defaults = {
                 priority = 100,
                 healsonly = false,
                 tanksonly = false,
+                activeDuration = true, -- "Show active duration" for this spell (if the frame has it enabled)
+            },
+            -- Divine Guardian (Divine Sacrifice talent effect on the raid)
+            [53530] = {
+                enable = true,
+                alwaysShow = true,
+                group = 1,
+                priority = 194
             },
             -- DSac
             [64205] = {

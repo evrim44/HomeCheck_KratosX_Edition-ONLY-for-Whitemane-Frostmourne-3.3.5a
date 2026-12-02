@@ -1,8 +1,8 @@
 ## Interface: 30300
-## Title: HomeCheck (v2.0.3) - |cff00ff00KratosX Edition|r
-## Notes: Tracks raid cooldowns. v2.0.3 Custom: SKULL-ICONS for dead players, GRAY-BARS when dead or out-of-range, CLASS-COLORS and LIVE-TALENT-SYNC (auto-corrects cooldown times instantly in range) by [Kratosx].
+## Title: HomeCheck (v2.0.4) - |cff00ff00KratosX Edition|r
+## Notes: Tracks raid cooldowns. v2.0.4 Custom: SKULL-ICONS for dead players, GRAY-BARS when dead or out-of-range, CLASS-COLORS and LIVE-TALENT-SYNC (auto-corrects cooldown times instantly in range) by [Kratosx].
 ## Notes-ruRU: Отслеживает кулдауны игроков в группе/рейде
-## Version: 2.0.3
+## Version: 2.0.4
 ## OptionalDeps: LibStub, CallbackHandler-1.0, ChatThrottleLib, Ace3, LibSharedMedia-3.0, LibTalentQuery-1.0, LibGroupTalents-1.0, LibRangeCheck-2.0
 ## SavedVariables: HomeCheck_DB
 ## Author: Homerocker, Modified by Kratosx

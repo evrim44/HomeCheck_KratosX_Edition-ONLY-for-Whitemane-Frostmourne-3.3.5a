@@ -35,6 +35,43 @@ local ReadinessTimestamp = {}
 
 local childSpells = {}
 
+-- WoW never frees frames: bars that are removed are kept here and reused
+-- for the next cooldown instead of creating new frames every time
+local framePool = {}
+
+-- auras that share their name with a tracked spell but are NOT that spell
+-- (looked up by name they would restart the wrong bar)
+local ignoredSpellIDs = {
+    [57933] = true, -- Tricks of the Trade: 15% damage buff (shares the name with the threat transfer)
+}
+
+local relevantCombatEvents = {
+    SPELL_CAST_SUCCESS = true,
+    SPELL_RESURRECT = true,
+    SPELL_AURA_APPLIED = true,
+    SPELL_HEAL = true,
+    UNIT_DIED = true,
+    SPELL_AURA_REMOVED = true, -- ends the "active effect" display early
+    SPELL_MISSED = true, -- immune / resisted: the effect never landed
+}
+
+-- last miss per caster + spell, in case the miss is logged before the cast
+local recentMisses = {}
+
+-- title bar properties are never inherited (created once instead of on every call)
+local titleBarProperties = {
+    showTitleBar = true,
+    titleText = true,
+    titleBarHeight = true,
+    titleFontSize = true,
+    titleBackgroundColor = true
+}
+
+-- range results are cached briefly: one player with several bars is checked only once
+local rangeCache, rangeCacheTime = {}, 0
+-- same for "is this player dead": sorting compares every bar with every other bar
+local deadCache, deadCacheTime = {}, 0
+
 local groups = 10
 
 local date, floor, GetTime, pairs, select, string, strsplit, table, time, tonumber, tostring, type, unpack = date, floor, GetTime, pairs, select, {
@@ -85,44 +122,80 @@ end
 
 HomeCheck:SetScript("OnEvent", function(self, event, ...)
     if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        local _, combatEvent, _, playerName, _, _, targetName, _, spellID, spellName = ...
+        local _, combatEvent, _, playerName, _, destGUID, targetName, _, spellID, spellName = ...
+        -- cheap check first: ignore the hundreds of combat log events we never use
+        if not relevantCombatEvents[combatEvent] then
+            return
+        end
+
+        if combatEvent == "UNIT_DIED" then
+            -- the dead unit is the destination, there is no source
+            playerName = targetName
+        elseif combatEvent ~= "SPELL_HEAL" then
+            if ignoredSpellIDs[spellID] then
+                return
+            end
+            -- buff that only shows the active effect of a tracked spell (never starts a cooldown)
+            if not self.spells[spellID] and self.activeAuraNames and self.activeAuraNames[spellName]
+                    and (combatEvent == "SPELL_AURA_APPLIED" or combatEvent == "SPELL_AURA_REMOVED") then
+                if UnitInRaid(playerName) or UnitInParty(playerName) then
+                    self:ActiveAuraEvent(combatEvent, playerName, self.activeAuraNames[spellName], spellName, targetName)
+                end
+                return
+            end
+            -- resolve the spell before the (more expensive) raid/party lookup
+            if not self.spells[spellID] then
+                spellID = self.localizedSpellNames[spellName]
+            end
+            if not spellID then
+                -- a spell nobody here tracks
+                return
+            end
+        elseif spellID ~= 48153 then
+            -- the only heal we care about is the Guardian Spirit proc
+            return
+        end
+
         if not UnitInRaid(playerName) and not UnitInParty(playerName) then
             return
         end
 
 
-        if combatEvent == "SPELL_CAST_SUCCESS" and spellID == 48788 then
 
-
-            if GetSpellInfo("Verbessertes Handauflegung") or GetSpellInfo("Improved Lay on Hands") then
-                self.LoHHasNoBuff = false
-            else
-                self.LoHHasNoBuff = true 
-            end
-            
-
-            self:setCooldown(spellID, playerName, true, targetName)
-
-
-        elseif combatEvent == "SPELL_CAST_SUCCESS" or combatEvent == "SPELL_RESURRECT" or combatEvent == "SPELL_AURA_APPLIED" then
-            if not self.spells[spellID] then
-                spellID = self.localizedSpellNames[spellName]
-            end
-
+        if combatEvent == "SPELL_CAST_SUCCESS" or combatEvent == "SPELL_RESURRECT" or combatEvent == "SPELL_AURA_APPLIED" then
             if combatEvent == "SPELL_AURA_APPLIED" then
-                targetName = nil
-                if spellID == 64843 or spellID == 64901 or spellID == 48447 then
-                    if self:getCDLeft(playerName, spellID) > 10 then
-                        return
-                    end
+                -- exact remaining time of the effect (talents/glyphs) for the active display
+                self:RefineActive(playerName, spellID, targetName or playerName)
+                -- keep the target for auras on someone else (e.g. Soulstone),
+                -- drop it for auras on the caster himself (procs, trinkets, MD/ToT effect)
+                if targetName == playerName then
+                    targetName = nil
+                end
+                -- An aura only starts a cooldown when that bar is not already running.
+                -- Spells that are cast have started it already; this stops later or repeated
+                -- auras (Hymn/Tranquility ticks, procs) from restarting a running bar.
+                -- Aura-only spells (Soulstone, trinket procs ...) still start normally.
+                if self:getCDLeft(playerName, spellID) > 0 then
+                    return
                 end
             end
 
+            if combatEvent == "SPELL_RESURRECT" then
+                self:ForgetUnitState(targetName)
+            end
+            -- player target? (some effects are shorter on players, e.g. Repentance)
+            self.castOnPlayer = destGUID and destGUID ~= "" and tonumber(destGUID:sub(5, 5), 16) and tonumber(destGUID:sub(5, 5), 16) % 8 == 0 or nil
             self:setCooldown(spellID, playerName, true, targetName)
+            self.castOnPlayer = nil
+        elseif combatEvent == "SPELL_AURA_REMOVED" then
+            self:AuraRemoved(playerName, spellID, targetName)
+        elseif combatEvent == "SPELL_MISSED" then
+            self:ActiveMissed(playerName, spellID, targetName)
         elseif combatEvent == "SPELL_HEAL" and spellID == 48153 then
             self:GSProc(targetName)
         elseif combatEvent == "UNIT_DIED" then
             self.deadUnits[playerName] = true
+            self:ForgetUnitState(playerName)
             self:sortFrames() 
         elseif combatEvent == "SPELL_RESURRECT" then
             self:sortFrames()
@@ -194,6 +267,17 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
             end
         end
 
+        -- buffs with their own name that show a spell's active effect (e.g. Improved Lay on Hands)
+        self.activeAuraNames = {}
+        for trackedID, spellConfig in pairs(self.spells) do
+            if spellConfig.activeAuraSpell then
+                local auraName = GetSpellInfo(spellConfig.activeAuraSpell)
+                if auraName then
+                    self.activeAuraNames[auraName] = trackedID
+                end
+            end
+        end
+
         for i = 1, groups do
             self:getGroup(i)
         end
@@ -208,6 +292,7 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
         SlashCmdList["HOMECHECKRESET"] = function()
             HomeCheck:ResetAllCooldowns()
         end
+        print("|cff00ff00[HomeCheck]|r KratosX Edition v" .. (GetAddOnMetadata("HomeCheck", "Version") or "?") .. " loaded. |cffffff00/homecheck|r = options, |cffffff00/hcreset|r = reset all bars (if they did not reset)")
         self:UnregisterEvent("ADDON_LOADED")
         self:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
         self:RegisterEvent("UNIT_SPELLCAST_SENT")
@@ -227,6 +312,9 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
                 self:RegisterComm(k)
             end
         end
+
+        -- one shared 1-second ticker for all running cooldown bars
+        self:ScheduleRepeatingTimer("TickCooldowns", 1)
 
         self:ScheduleRepeatingTimer(function()
 
@@ -270,44 +358,32 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
             
             for i = 1, #self.groups do
                 self:sortFrames(i)
-                self:repositionFrames(i)
             end
-        end, 2)
-        local dbmFrame = CreateFrame("Frame")
-        dbmFrame:RegisterEvent("ADDON_LOADED")
-        dbmFrame:SetScript("OnEvent", function(self, event, addon)
-            if addon == "DBM-Core" then
-                HomeCheck:ScheduleTimer(function()
-                    if DBM and DBM.RegisterCallback then
-                        DBM:RegisterCallback("kill", function(mod)
-                            HomeCheck:ResetAllCooldowns()
-                        end)
-                        
-                        DBM:RegisterCallback("wipe", function(mod)
-                            HomeCheck:ResetAllCooldowns()
-                        end)
-                        
-                        print("|cff00ff00[HomeCheck]|r Hooked into DBM for boss kill/wipe detection")
-                    end
-                end, 0.5)
-            end
-        end)
+        end, 1.5) -- range / colours / sorting refresh (seconds)
         if IsAddOnLoaded("DBM-Core") then
-            self:ScheduleTimer(function()
-                if DBM and DBM.RegisterCallback then
-                    DBM:RegisterCallback("kill", function(mod)
-                        HomeCheck:ResetAllCooldowns()
-                    end)
-
-                    DBM:RegisterCallback("wipe", function(mod)
-                        HomeCheck:ResetAllCooldowns()
-                    end)
-                    print("|cff00ff00[HomeCheck]|r Hooked into DBM for boss kill/wipe detection")
+            self:ScheduleTimer("HookDBM", 1)
+        else
+            local dbmFrame = CreateFrame("Frame")
+            dbmFrame:RegisterEvent("ADDON_LOADED")
+            dbmFrame:SetScript("OnEvent", function(f, _, addon)
+                if addon == "DBM-Core" then
+                    f:UnregisterAllEvents()
+                    HomeCheck:ScheduleTimer("HookDBM", 0.5)
                 end
-            end, 1)
+            end)
         end
     end
 end)
+
+function HomeCheck:HookDBM()
+    if self.dbmHooked or not (DBM and DBM.RegisterCallback) then
+        return
+    end
+    self.dbmHooked = true
+    DBM:RegisterCallback("kill", function() HomeCheck:ResetAllCooldowns() end)
+    DBM:RegisterCallback("wipe", function() HomeCheck:ResetAllCooldowns() end)
+    print("|cff00ff00[HomeCheck]|r Hooked into DBM for boss kill/wipe detection")
+end
 
 function HomeCheck:OnCommReceived(...)
     local prefix, message, _, sender = ...
@@ -461,12 +537,17 @@ end
 ---@param target string|nil
 ---@param isRemote boolean|nil
 function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, testMode)
+    -- a fresh cast (not restored/synced remaining time) also starts the "active effect" display
+    local freshCast = CDLeft == true
 
     if CDLeft == 0 then
         for i = 1, #self.groups do
             for j = 1, #self.groups[i].CooldownFrames do
                 local frame = self.groups[i].CooldownFrames[j]
                 if frame.spellID == spellID and frame.playerName == playerName then
+                    if frame.activeEnd then
+                        self:EndActive(frame)
+                    end
                     frame.target = nil
                     if frame.targetFontString then 
                         frame.targetFontString:SetText("") 
@@ -479,7 +560,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
     if spellID == 48788 and not testMode then
         local spellProfile = self.db.profile.spells[spellID]
         if spellProfile then
-            local pointsLoH = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 8)) or 0
+            local pointsLoH = self:GetTalentPoints(playerName, 1, 8) or 0
             
 
             if spellProfile.improvedloh and pointsLoH == 0 then
@@ -494,7 +575,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsProt = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 13)) or 0
+            local pointsProt = self:GetTalentPoints(playerName, 2, 13) or 0
             if role ~= "tank" and pointsProt == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -507,8 +588,8 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsWotN = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 24)) or 0
-            local pointsImpFrost = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 21)) or 0
+            local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
+            local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
             if role ~= "tank" and pointsWotN == 0 and pointsImpFrost == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -520,8 +601,8 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsWotN = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 24)) or 0
-            local pointsImpFrost = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 21)) or 0
+            local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
+            local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
             
             if role ~= "tank" and pointsWotN == 0 and pointsImpFrost == 0 then
                 self:removeCooldownFrames(playerName, spellID)
@@ -535,8 +616,8 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsWotN = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 24)) or 0
-            local pointsImpFrost = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 21)) or 0
+            local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
+            local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
             if role ~= "tank" and pointsWotN == 0 and pointsImpFrost == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -549,7 +630,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsWarrior = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 3, 17)) or 0
+            local pointsWarrior = self:GetTalentPoints(playerName, 3, 17) or 0
             if role ~= "tank" and pointsWarrior == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -562,7 +643,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsNatReact = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 16)) or 0
+            local pointsNatReact = self:GetTalentPoints(playerName, 2, 16) or 0
             if role ~= "tank" or pointsNatReact == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -575,7 +656,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
         local tanksOnlySetting = self.db.profile.spells[spellID] and self.db.profile.spells[spellID].tanksonly
         if tanksOnlySetting then
             local role = self.LibGroupTalents:GetUnitRole(playerName)
-            local pointsNatReact = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 16)) or 0
+            local pointsNatReact = self:GetTalentPoints(playerName, 2, 16) or 0
             if role ~= "tank" or pointsNatReact == 0 then
                 self:removeCooldownFrames(playerName, spellID)
                 return 
@@ -687,33 +768,10 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
     if frame.CDLeft > 0 then
         frame.timerFontString:SetText(date("!%M:%S", frame.CDLeft):gsub('^0+:?0?', ''))
 
-        if not frame.CDtimer then
-            local tick = 1.0
-            frame.CDtimer = self:ScheduleRepeatingTimer(function()
-                frame.CDLeft = frame.CDReady - GetTime()
-
-                if frame.CDLeft <= 0 then
-                    self:CancelTimer(frame.CDtimer)
-                    frame.CDtimer = nil
-                    table.wipe(self.db.global.CDs[playerName][spellID])
-                    if not self:getSpellAlwaysShow(spellID) then
-                        self:removeCooldownFrames(playerName, spellID)
-                        self:repositionFrames(self:getSpellGroup(spellID))
-                        return
-                    else
-                        if frame.CDLeft < 0 then
-                            frame.CDLeft = 0
-                        end
-                        frame.timerFontString:SetText("R")
-                        self:setTimerColor(frame)
-                    end
-                elseif frame.timerText ~= floor(frame.CDLeft) then
-                    frame.timerText = floor(frame.CDLeft)
-                    frame.timerFontString:SetText(date("!%M:%S", frame.CDLeft):gsub('^0+:?0?', ''))
-                    self:setTimerColor(frame)
-                end
-                self:updateCooldownBarProgress(frame)
-            end, tick)
+        -- counted down by the shared ticker (TickCooldowns)
+        frame.ticking = true
+        if freshCast and self:HasActiveTalent(frame) and not self:MissedJustNow(playerName, spellID) then
+            self:StartActive(frame)
         end
     elseif not self:getSpellAlwaysShow(spellID) then
         self:removeCooldownFrames(playerName, spellID, true)
@@ -730,6 +788,263 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
     self:setTimerColor(frame)
 
     frame.initialized = true
+end
+
+-- Counts down every running bar once per second (one timer instead of one per bar).
+-- Walks each group backwards, so a bar that expires and is removed never makes the loop skip another.
+function HomeCheck:TickCooldowns()
+    local now = GetTime()
+    for i = 1, #self.groups do
+        local frames = self.groups[i].CooldownFrames
+        for j = #frames, 1, -1 do
+            local frame = frames[j]
+            if frame and frame.ticking then
+                frame.CDLeft = frame.CDReady - now
+
+                if frame.CDLeft <= 0 then
+                    frame.ticking = nil
+                    local playerName, spellID = frame.playerName, frame.spellID
+                    table.wipe(self.db.global.CDs[playerName][spellID])
+                    if not self:getSpellAlwaysShow(spellID) then
+                        self:removeCooldownFrames(playerName, spellID)
+                        self:repositionFrames(self:getSpellGroup(spellID))
+                    else
+                        frame.CDLeft = 0
+                        frame.timerFontString:SetText("R")
+                        self:setTimerColor(frame)
+                        self:updateCooldownBarProgress(frame)
+                    end
+                else
+                    if frame.timerText ~= floor(frame.CDLeft) then
+                        frame.timerText = floor(frame.CDLeft)
+                        frame.timerFontString:SetText(date("!%M:%S", frame.CDLeft):gsub('^0+:?0?', ''))
+                        self:setTimerColor(frame)
+                    end
+                    self:updateCooldownBarProgress(frame)
+                end
+            end
+        end
+    end
+end
+
+-- ============================================================================
+-- Active effect display: how long a cast spell (e.g. Shield Wall) is still ACTIVE,
+-- shown on top of its cooldown bar. Per frame group: Off / Spiral / Strip / Spiral + strip,
+-- plus optional seconds on the icon. Duration comes from "duration" in Spells.lua and is
+-- corrected by the real buff (UnitBuff) and ended early by SPELL_AURA_REMOVED.
+-- Cost: "Off" does nothing. The spiral is drawn by the game itself (no addon code runs).
+-- Strip/seconds use one small updater that only runs while such an effect is active.
+-- ============================================================================
+local activeFrames = {}
+local activeDriver = CreateFrame("Frame")
+activeDriver:Hide()
+local activeElapsed = 0
+activeDriver:SetScript("OnUpdate", function(driver, elapsed)
+    activeElapsed = activeElapsed + elapsed
+    if activeElapsed < 0.05 then
+        return
+    end
+    activeElapsed = 0
+    local any = false
+    for frame in pairs(activeFrames) do
+        HomeCheck:UpdateActiveFrame(frame)
+        any = true
+    end
+    if not any or not next(activeFrames) then
+        driver:Hide()
+    end
+end)
+
+-- some effects need a talent (e.g. Improved Lay on Hands): "activeTalent = {tab, index}" in Spells.lua
+function HomeCheck:HasActiveTalent(frame)
+    local need = self.spells[frame.spellID] and self.spells[frame.spellID].activeTalent
+    if not need then
+        return true
+    end
+    return (self:GetTalentPoints(frame.playerName, need[1], need[2]) or 0) > 0
+end
+
+-- immune, resisted, evaded ...: the debuff/buff never landed, so there is nothing active to show
+function HomeCheck:ActiveMissed(caster, spellID, dest)
+    if not spellID or not self.spells[spellID] or not self.spells[spellID].duration then
+        return
+    end
+    recentMisses[caster .. ":" .. spellID] = GetTime()
+    local frame = self:getCooldownFrame(caster, spellID)
+    if frame and frame.activeEnd and (not frame.target or frame.target == dest) then
+        self:EndActive(frame)
+    end
+end
+
+function HomeCheck:MissedJustNow(caster, spellID)
+    local missed = recentMisses[caster .. ":" .. spellID]
+    return missed and GetTime() - missed < 0.5
+end
+
+-- per spell: "Show active duration" in the spell options (default on)
+function HomeCheck:isActiveEnabledForSpell(spellID)
+    local spellProfile = self.db.profile.spells[spellID]
+    return not spellProfile or spellProfile.activeDuration ~= false
+end
+
+-- applied/removed buff that belongs to a tracked spell under another name
+function HomeCheck:ActiveAuraEvent(combatEvent, caster, trackedID, auraName, dest)
+    local frame = self:getCooldownFrame(caster, trackedID)
+    if not frame then
+        return
+    end
+    if combatEvent == "SPELL_AURA_APPLIED" then
+        -- the buff itself proves the talent, so this starts the display even without talent data
+        local _, _, _, _, _, duration, expires = UnitBuff(dest or caster, auraName)
+        if duration and duration > 0 and expires and expires > GetTime() then
+            self:StartActive(frame, duration, expires)
+        elseif not frame.activeEnd then
+            self:StartActive(frame)
+        end
+    elseif frame.activeEnd and (dest == caster or (dest and dest == frame.target)) then
+        self:EndActive(frame)
+    end
+end
+
+function HomeCheck:StartActive(frame, duration, expires)
+    local spell = self.spells[frame.spellID]
+    if not duration and spell and spell.pvpDuration and self.castOnPlayer then
+        duration = spell.pvpDuration
+    end
+    duration = duration or (spell and spell.duration)
+    if not duration or duration <= 0 then
+        return
+    end
+    frame.activeDur = duration
+    frame.activeEnd = expires or (GetTime() + duration)
+    self:ApplyActiveVisuals(frame)
+end
+
+function HomeCheck:EndActive(frame)
+    frame.activeEnd, frame.activeDur = nil, nil
+    self:ApplyActiveVisuals(frame)
+end
+
+-- the real buff tells the exact duration (talents, glyphs); called on SPELL_AURA_APPLIED
+function HomeCheck:RefineActive(caster, spellID, dest)
+    if not spellID or not self.spells[spellID] or not self.spells[spellID].duration or self.spells[spellID].activeFixed then
+        return
+    end
+    local frame = self:getCooldownFrame(caster, spellID)
+    if not frame or not frame.activeEnd or not dest then
+        return
+    end
+    -- buffs on friends; debuffs (stun, incapacitate) can only be read on group members
+    local spellName = GetSpellInfo(spellID)
+    local _, _, _, _, _, duration, expires = UnitBuff(dest, spellName)
+    if not duration then
+        _, _, _, _, _, duration, expires = UnitDebuff(dest, spellName)
+    end
+    if duration and duration > 0 and expires and expires > GetTime() then
+        self:StartActive(frame, duration, expires)
+    end
+end
+
+-- buff gone early (consumed, cancelled, dispelled, caster/target died)
+function HomeCheck:AuraRemoved(caster, spellID, dest)
+    if not spellID or not self.spells[spellID] or not self.spells[spellID].duration or self.spells[spellID].activeFixed then
+        return
+    end
+    local frame = self:getCooldownFrame(caster, spellID)
+    if frame and frame.activeEnd and (dest == caster or (dest and dest == frame.target)) then
+        self:EndActive(frame)
+    end
+end
+
+function HomeCheck:ApplyActiveVisuals(frame)
+    local active = frame.activeEnd and frame.activeEnd > GetTime() and self:isActiveEnabledForSpell(frame.spellID)
+    local style = active and self:getIPropBySpellId(frame.spellID, "activeStyle") or "off"
+    local showSpiral = style == "spiral" or style == "both"
+    local showStrip = style == "strip" or style == "both"
+    local showNumber = active and self:getIPropBySpellId(frame.spellID, "activeNumber")
+
+    if showSpiral then
+        if not frame.activeSpiral then
+            frame.activeSpiral = CreateFrame("Cooldown", nil, frame)
+            frame.activeSpiral:SetAllPoints(frame.icon)
+            frame.activeSpiral.noCooldownCount = true -- OmniCC: no extra numbers on this spiral
+        end
+        frame.activeSpiral:Show()
+        frame.activeSpiral:SetCooldown(frame.activeEnd - frame.activeDur, frame.activeDur)
+    elseif frame.activeSpiral then
+        frame.activeSpiral:SetCooldown(0, 0)
+        frame.activeSpiral:Hide()
+    end
+
+    if showStrip then
+        if not frame.activeStrip then
+            frame.activeStrip = frame.bar:CreateTexture(nil, "OVERLAY")
+            frame.activeStrip:SetTexture("Interface\\Buttons\\WHITE8X8")
+            frame.activeStrip:SetVertexColor(0.49, 1, 0.49, 0.9)
+            frame.activeStrip:SetPoint("BOTTOMLEFT", frame.bar, "BOTTOMLEFT")
+        end
+        frame.activeStrip:SetHeight(math.max(2, floor((frame:GetHeight() or 14) * 0.15 + 0.5)))
+        frame.activeStrip:Show()
+    elseif frame.activeStrip then
+        frame.activeStrip:Hide()
+    end
+
+    if showNumber then
+        if not frame.activeOverlay then
+            -- own frame level so the seconds stay above the spiral
+            frame.activeOverlay = CreateFrame("Frame", nil, frame)
+            frame.activeOverlay:SetAllPoints(frame.icon)
+            frame.activeNumber = frame.activeOverlay:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            frame.activeNumber:SetPoint("CENTER", frame.activeOverlay, "CENTER", 0, 0)
+            frame.activeNumber:SetTextColor(0.49, 1, 0.49, 1)
+        end
+        frame.activeOverlay:SetFrameLevel(frame:GetFrameLevel() + 5)
+        local font = frame.activeNumber:GetFont()
+        frame.activeNumber:SetFont(font, math.max(8, floor((frame:GetHeight() or 14) * 0.65)), "OUTLINE")
+        frame.activeNumberValue = nil
+        frame.activeOverlay:Show()
+    elseif frame.activeOverlay then
+        frame.activeOverlay:Hide()
+    end
+
+    -- the spiral animates by itself; only strip and seconds need the updater
+    if showStrip or showNumber then
+        activeFrames[frame] = true
+        self:UpdateActiveFrame(frame)
+        activeDriver:Show()
+    else
+        activeFrames[frame] = nil
+    end
+end
+
+function HomeCheck:UpdateActiveFrame(frame)
+    local left = frame.activeEnd and (frame.activeEnd - GetTime()) or 0
+    if left <= 0 then
+        self:EndActive(frame)
+        return
+    end
+    if frame.activeStrip and frame.activeStrip:IsShown() then
+        local width = (frame.bar:GetWidth() or 0) * left / frame.activeDur
+        frame.activeStrip:SetWidth(width > 1 and width or 1)
+    end
+    if frame.activeOverlay and frame.activeOverlay:IsShown() then
+        local seconds = math.ceil(left)
+        if frame.activeNumberValue ~= seconds then
+            frame.activeNumberValue = seconds
+            frame.activeNumber:SetText(seconds)
+        end
+    end
+end
+
+-- re-apply after an option change (style / seconds) for every bar of the affected groups
+function HomeCheck:RefreshActiveVisuals(groupIndex)
+    for j = 1, #self.groups do
+        if j == groupIndex or self.db.profile[j].inherit == groupIndex then
+            for k = 1, #self.groups[j].CooldownFrames do
+                self:ApplyActiveVisuals(self.groups[j].CooldownFrames[k])
+            end
+        end
+    end
 end
 
 function HomeCheck:getCooldownFrame(playerName, spellID)
@@ -749,7 +1064,47 @@ function HomeCheck:createCooldownFrame(playerName, spellID, testMode)
     end
 
     local group = self:getGroup(self:getSpellGroup(spellID))
-    frame = CreateFrame("Frame", nil, group)
+    frame = table.remove(framePool)
+    if frame then
+        -- reused bar: forget everything the previous cooldown left behind
+        frame.target = nil
+        frame.targetFontString:SetText("")
+        frame.timerFontString:SetText("")
+        frame.timerText = nil
+        frame.inRange = nil
+        frame.barColorState, frame.barColorOpacity, frame.barColorClass = nil, nil, nil
+        frame.timerColorState = nil
+        frame.initialized = nil
+        frame.isRemote = nil
+        frame.CDReady = nil
+        frame.ticking = nil
+        frame.lastClick = nil
+        frame:SetParent(group)
+        frame:Show()
+    else
+        frame = CreateFrame("Frame", nil, group)
+
+        frame.icon = frame:CreateTexture(nil, "OVERLAY")
+        frame.icon:SetPoint("LEFT")
+
+        frame.bar = CreateFrame("Frame", nil, frame)
+        frame.bar:SetPoint("TOPLEFT", frame.icon, "TOPRIGHT")
+        frame.bar:SetPoint("BOTTOMRIGHT")
+
+        frame.bar.active = frame.bar:CreateTexture(nil, "ARTWORK")
+        frame.bar.active:SetPoint("LEFT")
+        frame.bar.inactive = frame.bar:CreateTexture(nil, "ARTWORK")
+        frame.bar.inactive:SetPoint("RIGHT")
+        frame.bar.inactive:SetPoint("LEFT", frame.bar.active, "RIGHT")
+
+        frame.playerNameFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        frame.playerNameFontString:SetTextColor(1, 1, 1, 1)
+
+        frame.targetFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        frame.targetFontString:SetPoint("LEFT", frame.playerNameFontString, "RIGHT", 1, 0)
+
+        frame.timerFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    end
 
     frame.playerName = playerName
     frame.spellID = spellID
@@ -761,36 +1116,15 @@ function HomeCheck:createCooldownFrame(playerName, spellID, testMode)
     frame.CD = self:getSpellCooldown(frame)
     frame.testMode = testMode
 
-    frame.icon = frame:CreateTexture(nil, "OVERLAY")
-    frame.icon:SetPoint("LEFT")
     frame.icon:SetTexture(select(3, GetSpellInfo(spellID)))
-
-    frame.bar = CreateFrame("Frame", nil, frame)
-    frame.bar:SetPoint("TOPLEFT", frame.icon, "TOPRIGHT")
-    frame.bar:SetPoint("BOTTOMRIGHT")
-
-    frame.bar.active = frame.bar:CreateTexture(nil, "ARTWORK")
-    frame.bar.active:SetPoint("LEFT")
-    frame.bar.inactive = frame.bar:CreateTexture(nil, "ARTWORK")
-    frame.bar.inactive:SetPoint("RIGHT")
-    frame.bar.inactive:SetPoint("LEFT", frame.bar.active, "RIGHT")
+    frame.playerNameFontString:SetText(frame.playerName)
 
     self:updateRange(frame)
 
-    frame.playerNameFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    frame.playerNameFontString:SetText(frame.playerName)
-    frame.playerNameFontString:SetTextColor(1, 1, 1, 1)
-
-    frame.targetFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    frame.targetFontString:SetPoint("LEFT", frame.playerNameFontString, "RIGHT", 1, 0)
-
-    frame.timerFontString = frame.bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-
     self:applyGroupSettings(frame)
 
-    if self.db.global.link then
-        self:EnableMouse(frame)
-    end
+    -- a reused bar may still carry the click handler of the old setting
+    self:EnableMouse(frame, not self.db.global.link)
 
     table.insert(group.CooldownFrames, frame)
     
@@ -883,11 +1217,13 @@ function HomeCheck:removeCooldownFrames(playerName, spellID, onlyWhenReady, star
             ) or (
                     testMode and self.groups[i].CooldownFrames[j].testMode
             ) then
-                self.groups[i].CooldownFrames[j]:Hide()
-                if self.groups[i].CooldownFrames[j].CDtimer then
-                    self:CancelTimer(self.groups[i].CooldownFrames[j].CDtimer)
+                local released = table.remove(self.groups[i].CooldownFrames, j)
+                released:Hide()
+                released.ticking = nil
+                if released.activeEnd then
+                    self:EndActive(released)
                 end
-                table.remove(self.groups[i].CooldownFrames, j)
+                framePool[#framePool + 1] = released
                 self:updateFramesVisibility(i)
                 if spellID then
                     break
@@ -964,13 +1300,13 @@ function HomeCheck:refreshPlayerCooldowns(playerName, class)
             local spellProfile = self.db.profile.spells[spellID]
             local unitRole = self.LibGroupTalents:GetUnitRole(playerName)
             
-            local pointsHeal = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 8)) or 0
-            local pointsProt = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 13)) or 0
-            local pointsWotN = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 1, 24)) or 0
-            local pointsImpFrost = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 21)) or 0
-            local pointsWarrior = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 3, 17)) or 0
-            local pointsNatReact = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 16)) or 0
-            local pointsUA = select(5, self.LibGroupTalents:GetTalentInfo(playerName, 2, 24)) or 0
+            local pointsHeal = self:GetTalentPoints(playerName, 1, 8) or 0
+            local pointsProt = self:GetTalentPoints(playerName, 2, 13) or 0
+            local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
+            local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
+            local pointsWarrior = self:GetTalentPoints(playerName, 3, 17) or 0
+            local pointsNatReact = self:GetTalentPoints(playerName, 2, 16) or 0
+            local pointsUA = self:GetTalentPoints(playerName, 2, 24) or 0
 
             local canShow = false
 
@@ -1119,8 +1455,8 @@ function HomeCheck:cooldownSorter(frame1, frame2)
     local groupIndex = self:getSpellGroup(frame1.spellID)
 
 
-    local isDead1 = UnitIsDeadOrGhost(frame1.playerName) or (UnitHealth(frame1.playerName) == 0 and not UnitIsGhost(frame1.playerName))
-    local isDead2 = UnitIsDeadOrGhost(frame2.playerName) or (UnitHealth(frame2.playerName) == 0 and not UnitIsGhost(frame2.playerName))
+    local isDead1 = self:IsUnitDead(frame1.playerName)
+    local isDead2 = self:IsUnitDead(frame2.playerName)
 
     if isDead1 ~= isDead2 then
         if isDead1 then return true end
@@ -1351,9 +1687,12 @@ function HomeCheck:setTarget(frame, target)
     
  
     local class = select(2, UnitClass(target))
-    if class then
-        local targetClassColor = RAID_CLASS_COLORS[class]
-        frame.targetFontString:SetTextColor(targetClassColor.r, targetClassColor.g, targetClassColor.b, 1)
+    local color = class and RAID_CLASS_COLORS[class]
+    if color then
+        frame.targetFontString:SetTextColor(color.r, color.g, color.b, 1)
+    else
+        -- NPC / unknown: neutral grey (no class uses it), so the colour of a recycled frame never sticks
+        frame.targetFontString:SetTextColor(0.6, 0.6, 0.6, 1)
     end
 
 
@@ -1370,20 +1709,21 @@ end
 
 function HomeCheck:updateRange(frame)
     local alive = UnitIsDeadOrGhost(frame.playerName) == false
+    local limit = self:getIPropBySpellId(frame.spellID, "rangeLimit")
 
     if not frame.inRange then
         if frame.testMode then
             frame.inRange = (random(1, 100) <= 80) and 1 or 0
         else
-            frame.inRange = alive and self:UnitInRange(frame.playerName) and 1 or 0
+            frame.inRange = alive and self:UnitInRange(frame.playerName, limit) and 1 or 0
         end
         self:sortFrames()
     elseif not frame.testMode then
         if alive then
-            if frame.inRange == 0 and self:UnitInRange(frame.playerName) then
+            if frame.inRange == 0 and self:UnitInRange(frame.playerName, limit) then
                 frame.inRange = 1
                 self:sortFrames()
-            elseif frame.inRange == 1 and not self:UnitInRange(frame.playerName) then
+            elseif frame.inRange == 1 and not self:UnitInRange(frame.playerName, limit) then
                 frame.inRange = 0
                 self:sortFrames()
             end
@@ -1422,11 +1762,19 @@ function HomeCheck:setBarColor(frame)
         end
         return
     end
-    local isDead = UnitIsDeadOrGhost(frame.playerName) or (UnitHealth(frame.playerName) == 0 and not UnitIsGhost(frame.playerName))
+    local isDead = self:IsUnitDead(frame.playerName)
 
-    local inRange = self:UnitInRange(frame.playerName)
+    local inRange = self:UnitInRange(frame.playerName, self:getIPropBySpellId(frame.spellID, "rangeLimit"))
 
     local useDimout = self:getIPropBySpellId(frame.spellID, "rangeDimout")
+
+    -- only touch the texture when something actually changed
+    local state = isDead and "dead" or ((not useDimout or inRange) and "class" or "dim")
+    local opacity = self:getIPropBySpellId(frame.spellID, "opacity")
+    if frame.barColorState == state and frame.barColorOpacity == opacity and frame.barColorClass == frame.class then
+        return
+    end
+    frame.barColorState, frame.barColorOpacity, frame.barColorClass = state, opacity, frame.class
 
     if isDead then
 
@@ -1461,8 +1809,15 @@ function HomeCheck:setTimerColor(frame)
         return
     end
 
-    local isDead = UnitIsDeadOrGhost(frame.playerName) or (UnitHealth(frame.playerName) == 0 and not UnitIsGhost(frame.playerName))
+    local isDead = self:IsUnitDead(frame.playerName)
     
+
+    -- only repaint when the state changes (dead / ready / running)
+    local state = isDead and "dead" or (frame.CDLeft <= 0 and "ready" or "running")
+    if frame.timerColorState == state then
+        return
+    end
+    frame.timerColorState = state
 
     local skullIcon = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8"
     local _, _, spellIconPath = GetSpellInfo(frame.spellID)
@@ -1488,28 +1843,33 @@ end
 
 
 
+-- Talent points: own character via the live Blizzard API (no cache/latency),
+-- everybody else via LibGroupTalents.
+function HomeCheck:GetTalentPoints(playerName, tab, index)
+    if playerName == UnitName("player") then
+        return select(5, GetTalentInfo(tab, index)) or 0
+    end
+    return select(5, self.LibGroupTalents:GetTalentInfo(playerName, tab, index)) or 0
+end
+
 function HomeCheck:getSpellCooldown(frame)
     local CDmodifier = 0
     if frame.spellID == 498 or frame.spellID == 642 then
         -- Divine Shield and Divine Protection
-        CDmodifier = -30 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 2, 14)) or 0)
+        CDmodifier = -30 * (self:GetTalentPoints(frame.playerName, 2, 14) or 0)
     elseif frame.spellID == 10278 then
         -- HoP
-        CDmodifier = -60 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 2, 4)) or 0)
+        CDmodifier = -60 * (self:GetTalentPoints(frame.playerName, 2, 4) or 0)
     elseif frame.spellID == 48788 then
         -- Lay on Hands
-        local pointsLoH = select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 1, 8)) or 0        
-        if self.LoHHasNoBuff then
-            pointsLoH = 0
-        end
-        self.LoHHasNoBuff = nil 
+        local pointsLoH = self:GetTalentPoints(frame.playerName, 1, 8) or 0
         CDmodifier = -120 * pointsLoH
         if self:UnitHasGlyph(frame.playerName, 57955) then
             CDmodifier = CDmodifier - 300
         end
-    elseif frame.spellID == 20608 then
+    elseif frame.spellID == 21169 then
         -- Reincarnation
-        local talentPoints = select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 3, 3))
+        local talentPoints = self:GetTalentPoints(frame.playerName, 3, 3)
         if talentPoints == 1 then
             CDmodifier = -420
         elseif talentPoints == 2 then
@@ -1517,7 +1877,7 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 10308 then
         -- Hammer of Justice
-        local talentPoints = select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 2, 10)) or 0        
+        local talentPoints = self:GetTalentPoints(frame.playerName, 2, 10) or 0        
         if talentPoints == 1 then
             CDmodifier = -10
         elseif talentPoints == 2 then
@@ -1525,7 +1885,7 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 871 then
         -- Shield Wall
-        CDmodifier = -30 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 3, 13)) or 0)
+        CDmodifier = -30 * (self:GetTalentPoints(frame.playerName, 3, 13) or 0)
         if self:UnitHasGlyph(frame.playerName, 63329) then
             CDmodifier = CDmodifier - 120
         end
@@ -1536,7 +1896,7 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 48447 then
         -- Tranquility
-        local talentPoints = select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 3, 14))
+        local talentPoints = self:GetTalentPoints(frame.playerName, 3, 14)
         if talentPoints == 1 then
             CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.3
         elseif talentPoints == 2 then
@@ -1549,7 +1909,7 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 45438 then
         -- Ice Block
-        local talentPoints = select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 3, 3))
+        local talentPoints = self:GetTalentPoints(frame.playerName, 3, 3)
         if talentPoints == 1 then
             CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.07
         elseif talentPoints == 2 then
@@ -1559,13 +1919,13 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 66 or frame.spellID == 12051 then
         -- Invisibility or Evocation
-        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.15 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 1, 24)) or 0)
+        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.15 * (self:GetTalentPoints(frame.playerName, 1, 24) or 0)
     elseif frame.spellID == 12292 then
         -- Death Wish
-        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.11 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 2, 18)) or 0)
+        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.11 * (self:GetTalentPoints(frame.playerName, 2, 18) or 0)
     elseif frame.spellID == 10060 or frame.spellID == 33206 then
         -- Power Infusion and Pain Suppression
-        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.1 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 1, 23)) or 0)
+        CDmodifier = -(self.spells[frame.spellID] and self.spells[frame.spellID].cd or 0) * 0.1 * (self:GetTalentPoints(frame.playerName, 1, 23) or 0)
     elseif frame.spellID == 47788 then
         -- Guardian spirit
         if frame.CDLeft > self.spells[frame.spellID].cd then
@@ -1576,7 +1936,7 @@ function HomeCheck:getSpellCooldown(frame)
         end
     elseif frame.spellID == 42650 then
         -- Army of the Dead
-        CDmodifier = -120 * (select(5, self.LibGroupTalents:GetTalentInfo(frame.playerName, 3, 13)) or 0)
+        CDmodifier = -120 * (self:GetTalentPoints(frame.playerName, 3, 13) or 0)
     end
 
     return self.spells[frame.spellID].cd + CDmodifier
@@ -1585,7 +1945,9 @@ end
 function HomeCheck:cacheLocalizedSpellNames()
     for spellID, _ in pairs(self.spells) do
         local spellName = GetSpellInfo(spellID)
-        self.localizedSpellNames[spellName] = spellID
+        if spellName then
+            self.localizedSpellNames[spellName] = spellID
+        end
     end
 end
 
@@ -1633,8 +1995,52 @@ function HomeCheck:moveFrameToGroup(spellID, sourceGroupIndex, destGroupIndex, s
     end
 end
 
-function HomeCheck:UnitInRange(unit)
-    return select(2, self.LibRangeCheck:GetRange(unit))
+---IsUnitDead: dead or ghost (or 0 health), measured once per player per half second
+function HomeCheck:IsUnitDead(name)
+    local now = GetTime()
+    if now - deadCacheTime > 0.5 then
+        table.wipe(deadCache)
+        deadCacheTime = now
+    end
+    local dead = deadCache[name]
+    if dead == nil then
+        dead = (UnitIsDeadOrGhost(name) or (UnitHealth(name) == 0 and not UnitIsGhost(name))) and true or false
+        deadCache[name] = dead
+    end
+    return dead
+end
+
+-- forget the cached state of one player (death / resurrection seen in the combat log)
+function HomeCheck:ForgetUnitState(name)
+    if name then
+        deadCache[name] = nil
+        rangeCache[name] = nil
+    end
+end
+
+---UnitInRange
+---@param unit string player name
+---@param limit number|nil max distance in yards (frame group setting "rangeLimit");
+---       80 or nil = anything LibRangeCheck can still measure (original behaviour)
+function HomeCheck:UnitInRange(unit, limit)
+    if unit == UnitName("player") then
+        return true
+    end
+    local now = GetTime()
+    if now - rangeCacheTime > 0.5 then
+        table.wipe(rangeCache)
+        rangeCacheTime = now
+    end
+    -- the cache stores the measured upper bound (or false), so every group can apply its own limit
+    local maxRange = rangeCache[unit]
+    if maxRange == nil then
+        maxRange = select(2, self.LibRangeCheck:GetRange(unit)) or false
+        rangeCache[unit] = maxRange
+    end
+    if not maxRange then
+        return false
+    end
+    return not limit or limit >= 80 or maxRange <= limit
 end
 
 function HomeCheck:updateCooldownBarProgress(frame)
@@ -1748,15 +2154,6 @@ end
 ---@param frameId number frame group number
 ---@param propertyName string property name to get
 function HomeCheck:getIProp(frameId, propertyName)
-    -- Title bar properties are never inherited - always use the specific group's settings
-    local titleBarProperties = {
-        showTitleBar = true,
-        titleText = true,
-        titleBarHeight = true,
-        titleFontSize = true,
-        titleBackgroundColor = true
-    }
-
     if titleBarProperties[propertyName] then
         return self.db.profile[frameId][propertyName]
     else
@@ -1801,6 +2198,11 @@ function HomeCheck:setTestMode(enable)
                 -- Create test cooldown with varying times
                 local testCDLeft = random(1, 5) * 10
                 self:setCooldown(spellId, "Test frame", testCDLeft, nil, nil, true)
+                -- preview of the active effect display
+                local testFrame = self:getCooldownFrame("Test frame", spellId)
+                if testFrame and self.spells[spellId].duration then
+                    self:StartActive(testFrame)
+                end
             end
         end
     else
@@ -1813,27 +2215,22 @@ end
 
 function HomeCheck:ResetAllCooldowns()
     print("|cff00ff00[HomeCheck]|r Resetting all raid cooldowns...")
-    
+
+    local toReset = {}
     for i = 1, #self.groups do
         for j = 1, #self.groups[i].CooldownFrames do
             local frame = self.groups[i].CooldownFrames[j]
-            if frame then
-
-                frame.target = nil
-                
-
-                if frame.targetFontString then 
-                    frame.targetFontString:SetText("") 
-                end
-                
-
-                if frame.spellID ~= 47883 then
-                    self:setCooldown(frame.spellID, frame.playerName, 0)
-                end
+            -- skip test bars and Soulstone (47883)
+            if frame and not frame.testMode and frame.spellID ~= 47883 then
+                toReset[#toReset + 1] = { frame.spellID, frame.playerName }
             end
         end
     end
-    
+
+    for _, entry in ipairs(toReset) do
+        self:setCooldown(entry[1], entry[2], 0)
+    end
+
     self:repositionFrames()
 end
 

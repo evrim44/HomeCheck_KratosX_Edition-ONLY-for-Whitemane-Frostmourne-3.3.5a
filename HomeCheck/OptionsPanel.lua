@@ -134,7 +134,7 @@ function HomeCheck:OptionsPanel()
                 size = {
                     name = L["Size and position"],
                     type = "group",
-                    disabled = self.db.profile[i].inherit and i ~= 1,
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
                     args = {
                         frameWidth = {
                             name = L["Frame width"],
@@ -327,7 +327,7 @@ function HomeCheck:OptionsPanel()
                 colors = {
                     name = L["Colors"],
                     type = "group",
-                    disabled = self.db.profile[i].inherit and i ~= 1,
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
                     args = {
                         invertColors = {
                             name = L["Invert colors"],
@@ -405,7 +405,7 @@ function HomeCheck:OptionsPanel()
                 textures = {
                     name = L["Textures and fonts"],
                     type = "group",
-                    disabled = self.db.profile[i].inherit and i ~= 1,
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
                     args = {
                         barTexture = {
                             name = L["Bar texture"],
@@ -505,7 +505,7 @@ function HomeCheck:OptionsPanel()
                 range = {
                     name = L["Range"],
                     type = "group",
-                    disabled = self.db.profile[i].inherit and i ~= 1,
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
                     args = {
                         dimout = {
                             name = L["Dim out"],
@@ -535,6 +535,60 @@ function HomeCheck:OptionsPanel()
                             set = function(_, val)
                                 self.db.profile[i].rangeUngroup = val
                                 self:sortFrames(i)
+                            end
+                        },
+                        limit = {
+                            name = "Max range (yards)",
+                            desc = "Players farther away than this count as out of range (dimmed / moved down).\n80 = original behaviour: only players beyond ~80 yards or out of sight.\nSpells with a smaller range (e.g. Rebirth/Innervate 30, heals 40) can use a lower value in their own frame.",
+                            type = "select",
+                            values = { [30] = "30", [35] = "35", [40] = "40", [45] = "45", [60] = "60", [80] = "80 (default)" },
+                            get = function()
+                                return self.db.profile[i].rangeLimit
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].rangeLimit = val
+                                for j = 1, #self.groups do
+                                    if j == i or self.db.profile[j].inherit == i then
+                                        for k = 1, #self.groups[j].CooldownFrames do
+                                            self:updateRange(self.groups[j].CooldownFrames[k])
+                                        end
+                                        self:sortFrames(j)
+                                    end
+                                end
+                            end
+                        }
+                    }
+                },
+                active = {
+                    name = "Active effect",
+                    type = "group",
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
+                    args = {
+                        style = {
+                            name = "Show active duration",
+                            desc = "Shows how long a spell (e.g. Shield Wall, Pain Suppression) is still active on top of its cooldown bar.\nOff costs nothing. The spiral is drawn by the game itself.",
+                            type = "select",
+                            order = 1,
+                            values = { off = "Off", spiral = "Spiral on icon", strip = "Strip in bar", both = "Spiral + strip" },
+                            get = function()
+                                return self.db.profile[i].activeStyle
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].activeStyle = val
+                                self:RefreshActiveVisuals(i)
+                            end
+                        },
+                        number = {
+                            name = "Seconds on icon",
+                            desc = "Remaining active seconds as a small number on the icon.",
+                            type = "toggle",
+                            order = 2,
+                            get = function()
+                                return self.db.profile[i].activeNumber
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].activeNumber = val
+                                self:RefreshActiveVisuals(i)
                             end
                         }
                     }
@@ -669,10 +723,6 @@ function HomeCheck:OptionsPanel()
                         self:applyGroupSettings(self.groups[i].CooldownFrames[j])
                     end
                     self:repositionFrames(i)
-                    myOptionsTable.args.frames.args["frame" .. i].args.colors.disabled = val
-                    myOptionsTable.args.frames.args["frame" .. i].args.range.disabled = val
-                    myOptionsTable.args.frames.args["frame" .. i].args.size.disabled = val
-                    myOptionsTable.args.frames.args["frame" .. i].args.textures.disabled = val
                     LibStub("AceConfigRegistry-3.0"):NotifyChange("HomeCheck")
                 end,
                 get = function()
@@ -708,6 +758,7 @@ function HomeCheck:OptionsPanel()
     for spellID, spellConfig in pairs(self.spells) do
         if not spellConfig.parent then
             local name, _, icon = GetSpellInfo(spellID)
+            name = name or ("Spell " .. spellID) -- custom spell unknown to this client
             myOptionsTable.args.spells.args[tostring(spellID)] = {
                 name = name,
                 icon = icon,
@@ -818,6 +869,28 @@ function HomeCheck:OptionsPanel()
             end
 
 
+            if self.spells[spellID].duration then
+                myOptionsTable.args.spells.args[tostring(spellID)].args.activeDuration = {
+                    name = "Show active duration",
+                    type = "toggle",
+                    desc = "Show how long this spell is still active (spiral / strip / seconds).\nHow it looks is set per frame under Frames > Active effect.",
+                    order = 7,
+                    disabled = not self.db.profile.spells[spellID].enable,
+                    set = function(_, val)
+                        self.db.profile.spells[spellID].activeDuration = val
+                        for g = 1, #self.groups do
+                            for k = 1, #self.groups[g].CooldownFrames do
+                                if self.groups[g].CooldownFrames[k].spellID == spellID then
+                                    self:ApplyActiveVisuals(self.groups[g].CooldownFrames[k])
+                                end
+                            end
+                        end
+                    end,
+                    get = function(_)
+                        return self.db.profile.spells[spellID].activeDuration ~= false
+                    end
+                }
+            end
             if self.spells[spellID].improvedloh then
                 myOptionsTable.args.spells.args[tostring(spellID)].args.improvedloh = {
                     name = "Improved LoH",
