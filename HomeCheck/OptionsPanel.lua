@@ -534,7 +534,12 @@ function HomeCheck:OptionsPanel()
                             end,
                             set = function(_, val)
                                 self.db.profile[i].rangeUngroup = val
-                                self:sortFrames(i)
+                                -- also the windows that use this window's settings
+                                for j = 1, #self.groups do
+                                    if j == i or self.db.profile[j].inherit == i then
+                                        self:sortFrames(j)
+                                    end
+                                end
                             end
                         },
                         limit = {
@@ -550,7 +555,7 @@ function HomeCheck:OptionsPanel()
                                 for j = 1, #self.groups do
                                     if j == i or self.db.profile[j].inherit == i then
                                         for k = 1, #self.groups[j].CooldownFrames do
-                                            self:updateRange(self.groups[j].CooldownFrames[k])
+                                            self:updateRange(self.groups[j].CooldownFrames[k], true)
                                         end
                                         self:sortFrames(j)
                                     end
@@ -589,6 +594,121 @@ function HomeCheck:OptionsPanel()
                             set = function(_, val)
                                 self.db.profile[i].activeNumber = val
                                 self:RefreshActiveVisuals(i)
+                            end
+                        }
+                    }
+                },
+                dead = {
+                    name = "Dead players",
+                    type = "group",
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
+                    args = {
+                        sort = {
+                            name = "Bars of dead players",
+                            desc = "Where the bars of dead players go.\n\nMove to bottom = as before.\nMove to top = dead players first.\nKeep normal place = sorted like everybody else (by priority).",
+                            type = "select",
+                            order = 1,
+                            values = { bottom = "Move to bottom (default)", top = "Move to top", none = "Keep normal place" },
+                            get = function()
+                                return self.db.profile[i].deadSort
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].deadSort = val
+                                for j = 1, #self.groups do
+                                    if j == i or self.db.profile[j].inherit == i then
+                                        self:sortFrames(j)
+                                    end
+                                end
+                            end
+                        },
+                        track = {
+                            name = "Show cooldown while dead",
+                            desc = "On (default): the grey bar keeps showing how long the cooldown still runs.\nOff: the whole bar stays grey while the player is dead.\n\nBoth cost the same: the bars are updated once per second either way.",
+                            type = "toggle",
+                            order = 2,
+                            width = "full",
+                            get = function()
+                                return self.db.profile[i].deadTrackCD
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].deadTrackCD = val
+                                self:RefreshDeadVisuals(i)
+                            end
+                        },
+                        showSkull = {
+                            name = "Show skull",
+                            desc = "Shows a skull for dead players.\n\nOff: no skull, the spell icon stays. The grey bar and the red timer still show that the player is dead.",
+                            type = "toggle",
+                            order = 3,
+                            width = "full",
+                            get = function()
+                                return self.db.profile[i].skullShow
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].skullShow = val
+                                self:RefreshDeadVisuals(i)
+                            end
+                        },
+                        skullSize = {
+                            name = "Skull size",
+                            desc = "Size of the skull compared to the icon.\n100% = as before.\n\nTip: test mode shows a few bars as dead players.",
+                            type = "range",
+                            order = 4,
+                            min = 0.5,
+                            max = 3,
+                            step = 0.05,
+                            isPercent = true,
+                            disabled = function() return (self.db.profile[i].inherit and i ~= 1) or not self.db.profile[i].skullShow end,
+                            get = function()
+                                return self.db.profile[i].skullSize
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].skullSize = val
+                                self:RefreshDeadVisuals(i)
+                            end
+                        },
+                        skull = {
+                            name = "Skull position",
+                            desc = "Moves the skull of dead players to the left or right (pixels).\n\n0 = the skull sits on the spell icon and hides it (as before).\nAny other value: the spell icon stays visible and the skull is moved:\npositive = to the right (over the bar), negative = to the left.\n\nTip: test mode shows a few bars as dead players.",
+                            type = "range",
+                            order = 5,
+                            min = -200,
+                            max = 400,
+                            softMin = -50,
+                            softMax = 200,
+                            step = 1,
+                            disabled = function() return (self.db.profile[i].inherit and i ~= 1) or not self.db.profile[i].skullShow end,
+                            get = function()
+                                return self.db.profile[i].skullOffset
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].skullOffset = val
+                                self:RefreshDeadVisuals(i)
+                            end
+                        }
+                    }
+                },
+                sorting = {
+                    name = "Sorting",
+                    type = "group",
+                    disabled = function() return self.db.profile[i].inherit and i ~= 1 end,
+                    args = {
+                        sortByCD = {
+                            name = "Ready bars on top",
+                            desc = "Only for bars of the same spell (e.g. several paladins with Hand of Sacrifice).\n\nOn (default): ready bars stay on top, a bar that is used moves below them (sorted by time left).\nOff: the bars keep a fixed order (by player name), ready or on cooldown.\n\nDead players (\"Dead players\" tab) and \"Ungroup\" (\"Range\" tab) keep their own settings.",
+                            type = "toggle",
+                            order = 1,
+                            width = "full",
+                            get = function()
+                                return self.db.profile[i].sortByCD
+                            end,
+                            set = function(_, val)
+                                self.db.profile[i].sortByCD = val
+                                for j = 1, #self.groups do
+                                    if j == i or self.db.profile[j].inherit == i then
+                                        self:sortFrames(j)
+                                    end
+                                end
                             end
                         }
                     }

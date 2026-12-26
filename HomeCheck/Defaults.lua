@@ -45,10 +45,16 @@ HomeCheck.defaults = {
             targetJustify = "r",
             inherit = 1,
             rangeDimout = true,
-            rangeUngroup = true,
+            rangeUngroup = false, -- off: range never moves bars (Dim out still greys them)
             rangeLimit = 80, -- yards; 80 = farthest LibRangeCheck can measure (original behaviour)
             activeStyle = "off", -- active effect display: off / spiral / strip / both
             activeNumber = false, -- remaining active seconds on the icon
+            deadSort = "bottom", -- bars of dead players: "bottom" / "top" / "none" (keep normal place)
+            deadTrackCD = true, -- dead players: grey bar keeps showing the cooldown (false = whole bar grey)
+            skullShow = true, -- skull for dead players on / off
+            skullSize = 1, -- skull size compared to the icon (1 = 100 %)
+            skullOffset = 0, -- skull of dead players: 0 = on the spell icon (hides it), else moved by x pixels
+            sortByCD = true, -- same spell: ready bars on top, used ones move down (false = fixed order by name)
             invertColors = false,
             -- Title bar settings (per-group, not inherited)
             showTitleBar = true,

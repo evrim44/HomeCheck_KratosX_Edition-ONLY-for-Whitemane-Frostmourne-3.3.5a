@@ -35,6 +35,18 @@ local ReadinessTimestamp = {}
 
 local childSpells = {}
 
+-- Misdirection / Tricks of the Trade: the initial cast (34477 / 57934) puts a buff on the
+-- hunter / rogue. The game starts the real 30 sec cooldown only when that buff ends (first attack,
+-- cancelled, expired, caster died); from then on the effect spell (35079 / 59628) shows the bar.
+local initialCastEffects = {
+    [34477] = 35079, -- Misdirection
+    [57934] = 59628, -- Tricks of the Trade
+}
+local effectInitialCasts = {
+    [35079] = 34477,
+    [59628] = 57934,
+}
+
 -- WoW never frees frames: bars that are removed are kept here and reused
 -- for the next cooldown instead of creating new frames every time
 local framePool = {}
@@ -43,6 +55,10 @@ local framePool = {}
 -- (looked up by name they would restart the wrong bar)
 local ignoredSpellIDs = {
     [57933] = true, -- Tricks of the Trade: 15% damage buff (shares the name with the threat transfer)
+    -- Guardian Spirit proc: the saved player "casts" this heal himself and it has the same name as
+    -- Guardian Spirit. Without this it became a Guardian Spirit bar of the saved player (tanks shown as
+    -- priests). The proc itself is still read from SPELL_HEAL (GSProc), that path is not affected.
+    [48153] = true,
 }
 
 local relevantCombatEvents = {
@@ -57,6 +73,26 @@ local relevantCombatEvents = {
 
 -- last miss per caster + spell, in case the miss is logged before the cast
 local recentMisses = {}
+
+-- casts with a target seen in our own combat log: "spellID:caster:target" -> time (kept 30 sec).
+-- Used to spot reports that are the exact reverse of such a cast (caster and target swapped).
+local recentTargetedCasts = {}
+local function rememberCast(spellID, caster, target)
+    local now = GetTime()
+    for key, seen in pairs(recentTargetedCasts) do
+        if now - seen > 30 then
+            recentTargetedCasts[key] = nil
+        end
+    end
+    recentTargetedCasts[spellID .. ":" .. caster .. ":" .. target] = now
+end
+
+-- Diagnosis (silent, no chat): where the report that is being handled right now comes from.
+-- Set by the combat log and addon message handlers, read only when a wrong report is recorded.
+local srcKind, srcA, srcB, srcC, srcD, srcE
+local function setReportSource(kind, a, b, c, d, e)
+    srcKind, srcA, srcB, srcC, srcD, srcE = kind, a, b, c, d, e
+end
 
 -- title bar properties are never inherited (created once instead of on every call)
 local titleBarProperties = {
@@ -76,7 +112,8 @@ local groups = 10
 
 local date, floor, GetTime, pairs, select, string, strsplit, table, time, tonumber, tostring, type, unpack = date, floor, GetTime, pairs, select, {
     find = string.find,
-    gmatch = string.gmatch
+    gmatch = string.gmatch,
+    format = string.format
 }, strsplit, {
     insert = table.insert,
     remove = table.remove,
@@ -84,6 +121,17 @@ local date, floor, GetTime, pairs, select, string, strsplit, table, time, tonumb
 }, time, tonumber, tostring, type, unpack
 
 HomeCheck:RegisterEvent("ADDON_LOADED")
+
+-- Timer text "1:05" / "45": the same text as date("!%M:%S", seconds):gsub('^0+:?0?', ''),
+-- without building and pattern-matching two extra strings per bar every second.
+-- (60+ minutes now show as "60:00" instead of starting again at "0".)
+local function formatTime(seconds)
+    seconds = floor(seconds)
+    if seconds < 60 then
+        return tostring(seconds)
+    end
+    return string.format("%d:%02d", floor(seconds / 60), seconds % 60)
+end
 
 function HomeCheck:LibGroupTalents_Update(...)
     local unit = select(3, ...)
@@ -133,8 +181,13 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
             playerName = targetName
         elseif combatEvent ~= "SPELL_HEAL" then
             if ignoredSpellIDs[spellID] then
+                if spellID == 48153 and (UnitInRaid(playerName) or UnitInParty(playerName)) then
+                    setReportSource("log", combatEvent, playerName, targetName, spellID, spellName)
+                    self:RecordWrongReport("Guardian Spirit proc logged as a cast, ignored", 47788, playerName, targetName)
+                end
                 return
             end
+            setReportSource("log", combatEvent, playerName, targetName, spellID, spellName)
             -- buff that only shows the active effect of a tracked spell (never starts a cooldown)
             if not self.spells[spellID] and self.activeAuraNames and self.activeAuraNames[spellName]
                     and (combatEvent == "SPELL_AURA_APPLIED" or combatEvent == "SPELL_AURA_REMOVED") then
@@ -163,6 +216,17 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
 
 
         if combatEvent == "SPELL_CAST_SUCCESS" or combatEvent == "SPELL_RESURRECT" or combatEvent == "SPELL_AURA_APPLIED" then
+            -- The exact reverse of a cast we just saw (target and caster swapped) must not start a
+            -- cooldown for the target: e.g. "Maewa used Hand of Sacrifice on Machwuff" right after
+            -- Machwuff used it on Maewa. Casts: only within 1 sec (real casts are never that close),
+            -- auras: within 30 sec (seen in raids about 10 sec after the real cast, when Hand of
+            -- Sacrifice ends).
+            local reverseWindow = (combatEvent == "SPELL_CAST_SUCCESS" and 1) or (combatEvent == "SPELL_AURA_APPLIED" and 30)
+            if reverseWindow and self:IsReversedReport(spellID, playerName, targetName, reverseWindow) then
+                self:RecordWrongReport("caster and target swapped, ignored", spellID, playerName, targetName)
+                return
+            end
+
             if combatEvent == "SPELL_AURA_APPLIED" then
                 -- exact remaining time of the effect (talents/glyphs) for the active display
                 self:RefineActive(playerName, spellID, targetName or playerName)
@@ -183,12 +247,16 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
             if combatEvent == "SPELL_RESURRECT" then
                 self:ForgetUnitState(targetName)
             end
+            if combatEvent == "SPELL_CAST_SUCCESS" and targetName and targetName ~= playerName and self:PlayerClassMatches(playerName, spellID) then
+                rememberCast(spellID, playerName, targetName)
+            end
             -- player target? (some effects are shorter on players, e.g. Repentance)
             self.castOnPlayer = destGUID and destGUID ~= "" and tonumber(destGUID:sub(5, 5), 16) and tonumber(destGUID:sub(5, 5), 16) % 8 == 0 or nil
             self:setCooldown(spellID, playerName, true, targetName)
             self.castOnPlayer = nil
         elseif combatEvent == "SPELL_AURA_REMOVED" then
             self:AuraRemoved(playerName, spellID, targetName)
+            self:InitialCastEnded(playerName, spellID)
         elseif combatEvent == "SPELL_MISSED" then
             self:ActiveMissed(playerName, spellID, targetName)
         elseif combatEvent == "SPELL_HEAL" and spellID == 48153 then
@@ -196,6 +264,8 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
         elseif combatEvent == "UNIT_DIED" then
             self.deadUnits[playerName] = true
             self:ForgetUnitState(playerName)
+            -- skull and grey bar right away, together with the move (not with the next refresh)
+            self:RefreshUnitVisuals(playerName)
             self:sortFrames() 
         elseif combatEvent == "SPELL_RESURRECT" then
             self:sortFrames()
@@ -344,17 +414,14 @@ HomeCheck:SetScript("OnEvent", function(self, event, ...)
                 end
             end
 
-            local originalSort = self.sortFrames
-            self.sortFrames = function() end 
-           
-             for i = 1, #self.groups do
+            -- colours and range of every bar first (without sorting in between),
+            -- then one sort per group below
+            for i = 1, #self.groups do
                 for j = 1, #self.groups[i].CooldownFrames do
                     self:setTimerColor(self.groups[i].CooldownFrames[j])
-                    self:updateRange(self.groups[i].CooldownFrames[j])
+                    self:updateRange(self.groups[i].CooldownFrames[j], true)
                 end
             end
-            
-            self.sortFrames = originalSort
             
             for i = 1, #self.groups do
                 self:sortFrames(i)
@@ -395,6 +462,7 @@ function HomeCheck:OnCommReceived(...)
     if sender == (UnitName("player")) then
         return
     end
+    setReportSource("comm", prefix, sender, type(message) == "string" and message:sub(1, 120) or tostring(message))
 
     local success, messageType, spellID, spellName, playerName, CDLeft, target
     if prefix == "oRA3" then
@@ -528,7 +596,13 @@ function HomeCheck:OnCommReceived(...)
         end
     end
 
-    self:setCooldown(spellID, playerName, CDLeft, target, true)
+    -- the reverse of a cast our own combat log just showed (names swapped by the sender) is ignored;
+    -- within 30 sec: in raids it came about 10 sec after the real cast, messages can be later
+    if not self:IsReversedReport(spellID, playerName, target, 30) then
+        self:setCooldown(spellID, playerName, CDLeft, target, true)
+    else
+        self:RecordWrongReport("caster and target swapped, ignored", spellID, playerName, target)
+    end
 end
 
 ---@param spellID number
@@ -537,6 +611,14 @@ end
 ---@param target string|nil
 ---@param isRemote boolean|nil
 function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, testMode)
+    -- A class spell only for players of that class: a wrong report (from the combat log or
+    -- another addon) must never show e.g. a warlock with Hand of Sacrifice. Also removes such a bar.
+    if not testMode and not self:PlayerClassMatches(playerName, spellID) then
+        self:RecordWrongReport("wrong class, ignored", spellID, playerName, target)
+        self:removeCooldownFrames(playerName, spellID)
+        return
+    end
+
     -- a fresh cast (not restored/synced remaining time) also starts the "active effect" display
     local freshCast = CDLeft == true
 
@@ -666,8 +748,9 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
 
 
 
-    if spellID == 23989 then
-        -- Readiness
+    if spellID == 23989 and CDLeft == true then
+        -- Readiness: only a real cast resets the hunter's cooldowns
+        -- (not a roster refresh, a restore after /reload or a reset of the Readiness bar itself)
         self:Readiness(playerName)
     end
 
@@ -685,6 +768,23 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
 
     if not self:isSpellEnabled(spellID) then
         return
+    end
+
+    -- Misdirection / Tricks of the Trade: while the initial cast still waits for the first attack,
+    -- its bar keeps running. A roster refresh (no time given) must never replace it with a
+    -- ready bar; after /reload or relog the waiting bar comes back from the saved variables.
+    if CDLeft == nil and not testMode and effectInitialCasts[spellID] then
+        local initialID = effectInitialCasts[spellID]
+        if self:getCDLeft(playerName, initialID) > 0 then
+            return
+        end
+        if self:getCDLeft(playerName, spellID) <= 0 then
+            local savedEffect = self.db.global.CDs[playerName][spellID].timestamp
+            local savedInitial = self.db.global.CDs[playerName][initialID].timestamp
+            if not (savedEffect and savedEffect > time()) and savedInitial and savedInitial > time() + 5 then
+                return self:setCooldown(initialID, playerName, nil, nil, isRemote, testMode)
+            end
+        end
     end
 
     if self.spells[spellID].parent then
@@ -751,6 +851,10 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
             self:setTarget(frame, self:getTarget(playerName, childSpells[spellID]))
         end
         self:removeCooldownFrames(playerName, childSpells[spellID])
+        -- MD/ToT: the waiting initial cast is over, it must not come back after /reload
+        if effectInitialCasts[spellID] and not testMode then
+            table.wipe(self.db.global.CDs[playerName][childSpells[spellID]])
+        end
     end
 
     frame.CDLeft = CDLeft or frame.CDLeft
@@ -766,7 +870,7 @@ function HomeCheck:setCooldown(spellID, playerName, CDLeft, target, isRemote, te
     end
 
     if frame.CDLeft > 0 then
-        frame.timerFontString:SetText(date("!%M:%S", frame.CDLeft):gsub('^0+:?0?', ''))
+        frame.timerFontString:SetText(formatTime(frame.CDLeft))
 
         -- counted down by the shared ticker (TickCooldowns)
         frame.ticking = true
@@ -817,13 +921,18 @@ function HomeCheck:TickCooldowns()
                 else
                     if frame.timerText ~= floor(frame.CDLeft) then
                         frame.timerText = floor(frame.CDLeft)
-                        frame.timerFontString:SetText(date("!%M:%S", frame.CDLeft):gsub('^0+:?0?', ''))
+                        frame.timerFontString:SetText(formatTime(frame.CDLeft))
                         self:setTimerColor(frame)
                     end
                     self:updateCooldownBarProgress(frame)
                 end
             end
         end
+    end
+
+    if self.sortPending then
+        -- somebody died or came back during this round
+        self:sortFrames()
     end
 end
 
@@ -956,6 +1065,27 @@ function HomeCheck:AuraRemoved(caster, spellID, dest)
     end
 end
 
+-- Misdirection / Tricks of the Trade: the buff of the initial cast ended (used on the first attack,
+-- cancelled, expired, caster died). The game starts the 30 sec cooldown right now.
+function HomeCheck:InitialCastEnded(caster, spellID)
+    local effectID = initialCastEffects[spellID]
+    if not effectID then
+        return
+    end
+    local now = GetTime()
+    -- cast again just now (after Readiness): the removal belongs to the previous buff
+    local initial = self:getCooldownFrame(caster, spellID)
+    if initial and initial.CDLeft > 0 and initial.CDReady and initial.CD and now - (initial.CDReady - initial.CD) < 1 then
+        return
+    end
+    -- the first attack applied 35079 / 59628 at the same moment and has started the bar already
+    local effect = self:getCooldownFrame(caster, effectID)
+    if effect and effect.CDLeft > 0 and effect.CDReady and effect.CD and now - (effect.CDReady - effect.CD) < 1 then
+        return
+    end
+    self:setCooldown(effectID, caster, true)
+end
+
 function HomeCheck:ApplyActiveVisuals(frame)
     local active = frame.activeEnd and frame.activeEnd > GetTime() and self:isActiveEnabledForSpell(frame.spellID)
     local style = active and self:getIPropBySpellId(frame.spellID, "activeStyle") or "off"
@@ -1079,6 +1209,9 @@ function HomeCheck:createCooldownFrame(playerName, spellID, testMode)
         frame.CDReady = nil
         frame.ticking = nil
         frame.lastClick = nil
+        frame.barWidth, frame.deadFull, frame.testDead, frame.sortDead = nil, nil, nil, nil
+        frame.posY, frame.posGroup = nil, nil
+        self:HideSkull(frame)
         frame:SetParent(group)
         frame:Show()
     else
@@ -1183,8 +1316,16 @@ function HomeCheck:repositionFrames(groupIndex)
     if self:getIProp(groupIndex, "showTitleBar") and self.groups[groupIndex].titleBar and self.groups[groupIndex].titleBar:IsShown() then
         titleBarHeight = self:getIProp(groupIndex, "titleBarHeight")
     end
-    for j = 1, #self.groups[groupIndex].CooldownFrames do
-        self.groups[groupIndex].CooldownFrames[j]:SetPoint("TOPLEFT", 0, -titleBarHeight - (self:getIProp(groupIndex, "iconSize") + self:getIProp(groupIndex, "padding")) * (j - 1))
+    local group = self.groups[groupIndex]
+    local step = self:getIProp(groupIndex, "iconSize") + self:getIProp(groupIndex, "padding")
+    for j = 1, #group.CooldownFrames do
+        local frame = group.CooldownFrames[j]
+        local y = -titleBarHeight - step * (j - 1)
+        -- re-anchor only bars whose place (or window) really changed
+        if frame.posY ~= y or frame.posGroup ~= group then
+            frame:SetPoint("TOPLEFT", 0, y)
+            frame.posY, frame.posGroup = y, group
+        end
     end
 end
 
@@ -1295,18 +1436,18 @@ function HomeCheck:refreshPlayerCooldowns(playerName, class)
     local _, pClass = UnitClass(playerName)
     if not pClass then pClass = class end
 
+    -- role and talents belong to the player, not to the spell: read them once per player
+    local unitRole = self.LibGroupTalents:GetUnitRole(playerName)
+    local pointsHeal = self:GetTalentPoints(playerName, 1, 8) or 0
+    local pointsProt = self:GetTalentPoints(playerName, 2, 13) or 0
+    local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
+    local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
+    local pointsWarrior = self:GetTalentPoints(playerName, 3, 17) or 0
+    local pointsNatReact = self:GetTalentPoints(playerName, 2, 16) or 0
+
     for spellID, spellConfig in pairs(self.spells) do
         if not spellConfig.class or spellConfig.class == pClass then
             local spellProfile = self.db.profile.spells[spellID]
-            local unitRole = self.LibGroupTalents:GetUnitRole(playerName)
-            
-            local pointsHeal = self:GetTalentPoints(playerName, 1, 8) or 0
-            local pointsProt = self:GetTalentPoints(playerName, 2, 13) or 0
-            local pointsWotN = self:GetTalentPoints(playerName, 1, 24) or 0
-            local pointsImpFrost = self:GetTalentPoints(playerName, 2, 21) or 0
-            local pointsWarrior = self:GetTalentPoints(playerName, 3, 17) or 0
-            local pointsNatReact = self:GetTalentPoints(playerName, 2, 16) or 0
-            local pointsUA = self:GetTalentPoints(playerName, 2, 24) or 0
 
             local canShow = false
 
@@ -1400,11 +1541,16 @@ function HomeCheck:Readiness(hunterName)
     if ReadinessTimestamp[hunterName] and time() - ReadinessTimestamp[hunterName] < 100 then
         return
     end
+    -- set first: resetting the bars below must never start another Readiness
+    ReadinessTimestamp[hunterName] = time()
 
     local refreshSpellIDs = {}
     for i = 1, #self.groups do
         for j = 1, #self.groups[i].CooldownFrames do
-            if self.groups[i].CooldownFrames[j].playerName == hunterName and self.groups[i].CooldownFrames[j].spellID ~= 34477 then
+            local spellID = self.groups[i].CooldownFrames[j].spellID
+            -- every bar of the hunter, Misdirection in both forms (34477 and 35079) too:
+            -- Readiness resets MD in the game ("MD, Readiness, MD again"). Only the Readiness bar itself stays.
+            if self.groups[i].CooldownFrames[j].playerName == hunterName and spellID ~= 23989 then
                 table.insert(refreshSpellIDs, self.groups[i].CooldownFrames[j].spellID)
             end
         end
@@ -1413,8 +1559,6 @@ function HomeCheck:Readiness(hunterName)
     for _, spellID in ipairs(refreshSpellIDs) do
         self:setCooldown(spellID, hunterName, 0)
     end
-
-    ReadinessTimestamp[hunterName] = time()
 end
 
 function HomeCheck:GSProc(targetName)
@@ -1429,65 +1573,93 @@ function HomeCheck:GSProc(targetName)
     end
 end
 
+-- settings of the group being sorted (read once per sort instead of once per comparison)
+local sortUngroup, sortDeadMode, sortByCooldown
+
 function HomeCheck:sortFrames(groupIndex)
     if not groupIndex then
+        self.sortPending = nil
         for i = 1, #self.groups do
             self:sortFrames(i)
         end
         return
     end
 
-    for j = 1, #self.groups[groupIndex].CooldownFrames - 1 do
-        for k = j + 1, #self.groups[groupIndex].CooldownFrames do
-            if self:cooldownSorter(self.groups[groupIndex].CooldownFrames[j], self.groups[groupIndex].CooldownFrames[k]) then
-                self.groups[groupIndex].CooldownFrames[j], self.groups[groupIndex].CooldownFrames[k] = self.groups[groupIndex].CooldownFrames[k], self.groups[groupIndex].CooldownFrames[j]
+    local frames = self.groups[groupIndex].CooldownFrames
+    local count = #frames
+    if count > 1 then
+        sortUngroup = self:getIProp(groupIndex, "rangeUngroup")
+        sortDeadMode = self:getIProp(groupIndex, "deadSort") or "bottom"
+        sortByCooldown = self:getIProp(groupIndex, "sortByCD") ~= false
+        -- values of every bar once, the comparison below runs up to count * count / 2 times
+        local spellProfiles = self.db.profile.spells
+        for j = 1, count do
+            local frame = frames[j]
+            local key = self.spells[frame.spellID].parent or frame.spellID
+            frame.sortKey = key
+            frame.sortPriority = spellProfiles[key].priority
+            frame.sortDead = self:IsFrameDead(frame)
+        end
+
+        for j = 1, count - 1 do
+            for k = j + 1, count do
+                if self:cooldownSorter(frames[j], frames[k]) then
+                    frames[j], frames[k] = frames[k], frames[j]
+                end
             end
         end
     end
     self:repositionFrames(groupIndex)
 end
 
----cooldownSorter
+---cooldownSorter (uses the values prepared by sortFrames)
 ---@param frame1 table cooldown frame to be moved
 ---@param frame2 table cooldown frame to compare against
 ---@return boolean true if frame1 should be below frame2
 function HomeCheck:cooldownSorter(frame1, frame2)
-    local groupIndex = self:getSpellGroup(frame1.spellID)
+    local isDead1, isDead2 = frame1.sortDead, frame2.sortDead
 
-
-    local isDead1 = self:IsUnitDead(frame1.playerName)
-    local isDead2 = self:IsUnitDead(frame2.playerName)
-
-    if isDead1 ~= isDead2 then
-        if isDead1 then return true end
-        if isDead2 then return false end
+    -- dead players: to the bottom (default), to the top, or keep their normal place ("none")
+    if isDead1 ~= isDead2 and sortDeadMode ~= "none" then
+        if sortDeadMode == "top" then
+            return isDead2
+        end
+        return isDead1
     end
 
-
-    local spellId1 = self.spells[frame1.spellID].parent or frame1.spellID
-    local spellId2 = self.spells[frame2.spellID].parent or frame2.spellID
-    
-
-    if frame1.inRange < frame2.inRange then
-        if self:getIProp(groupIndex, "rangeUngroup") then
-            return true
-        elseif spellId1 == spellId2 and self:getIProp(groupIndex, "rangeDimout") then
-            return true
+    -- "Ungroup" on: players out of range go below the players in range.
+    -- Off (default): range never moves a bar, "Dim out" only changes the colour.
+    if sortUngroup then
+        local range1, range2 = frame1.inRange, frame2.inRange
+        if sortDeadMode == "none" and (isDead1 or isDead2) then
+            -- "keep normal place": the (unknown) range of a dead player does not move his bar either
+            range1, range2 = 0, 0
         end
-    elseif frame1.inRange > frame2.inRange then
-        if self:getIProp(groupIndex, "rangeUngroup") or spellId1 == spellId2 then
+        if range1 < range2 then
+            return true
+        elseif range1 > range2 then
             return
         end
     end
 
+    local spellId1, spellId2 = frame1.sortKey, frame2.sortKey
 
-    if self.db.profile.spells[spellId1].priority < self.db.profile.spells[spellId2].priority then
+    local priority1, priority2 = frame1.sortPriority, frame2.sortPriority
+    if priority1 < priority2 then
         return true
     elseif spellId1 == spellId2 then
-        if frame1.CDLeft > frame2.CDLeft then
+        if sortByCooldown then
+            -- "Ready bars on top" (default): ready first, then by time left
+            if frame1.CDLeft > frame2.CDLeft then
+                return true
+            end
+        elseif frame1.playerName ~= frame2.playerName then
+            -- fixed order by player name, ready or on cooldown
+            return frame1.playerName > frame2.playerName
+        elseif frame1.spellID > frame2.spellID then
             return true
         end
-    elseif self.db.profile.spells[spellId1].priority == self.db.profile.spells[spellId2].priority and spellId1 < spellId2 then
+    elseif priority1 == priority2 and spellId1 < spellId2 then
         return true
     end
 end
@@ -1707,9 +1879,12 @@ function HomeCheck:setTarget(frame, target)
     return target
 end
 
-function HomeCheck:updateRange(frame)
-    local alive = UnitIsDeadOrGhost(frame.playerName) == false
+function HomeCheck:updateRange(frame, noSort)
+    -- UnitIsDeadOrGhost returns 1 or nil on 3.3.5, never false: the old "== false" check made
+    -- every player count as out of range for sorting, so "Ungroup" never worked in game
+    local alive = not self:IsUnitDead(frame.playerName)
     local limit = self:getIPropBySpellId(frame.spellID, "rangeLimit")
+    local changed = false
 
     if not frame.inRange then
         if frame.testMode then
@@ -1717,20 +1892,26 @@ function HomeCheck:updateRange(frame)
         else
             frame.inRange = alive and self:UnitInRange(frame.playerName, limit) and 1 or 0
         end
-        self:sortFrames()
+        changed = true
     elseif not frame.testMode then
         if alive then
             if frame.inRange == 0 and self:UnitInRange(frame.playerName, limit) then
                 frame.inRange = 1
-                self:sortFrames()
+                changed = true
             elseif frame.inRange == 1 and not self:UnitInRange(frame.playerName, limit) then
                 frame.inRange = 0
-                self:sortFrames()
+                changed = true
             end
-        else
+        elseif frame.inRange ~= 0 then
             frame.inRange = 0
-            self:sortFrames()
+            changed = true
         end
+    end
+
+    -- a range change only changes the order of the bar's own window
+    -- (noSort: the 1.5 sec refresh sorts every window once afterwards)
+    if changed and not noSort then
+        self:sortFrames(self:getSpellGroup(frame.spellID))
     end
 
     self:setBarColor(frame)
@@ -1754,15 +1935,24 @@ end
 ---@param frame
 function HomeCheck:setBarColor(frame)
     local playerClassColor = RAID_CLASS_COLORS[frame.class]
-    
+    local isDead = self:IsFrameDead(frame)
+
+    -- "Show cooldown while dead" off: the whole bar is grey while the player is dead
+    local deadFull = isDead and not self:getIPropBySpellId(frame.spellID, "deadTrackCD") or false
+    if (frame.deadFull or false) ~= deadFull then
+        frame.deadFull = deadFull
+        self:updateCooldownBarProgress(frame)
+    end
 
     if frame.testMode then
-        if playerClassColor then
+        if isDead then
+            -- test mode preview of a dead player
+            frame.bar.active:SetVertexColor(0.4, 0.4, 0.4, self:getIPropBySpellId(frame.spellID, "opacity"))
+        elseif playerClassColor then
             frame.bar.active:SetVertexColor(playerClassColor.r, playerClassColor.g, playerClassColor.b, self:getIPropBySpellId(frame.spellID, "opacity"))
         end
         return
     end
-    local isDead = self:IsUnitDead(frame.playerName)
 
     local inRange = self:UnitInRange(frame.playerName, self:getIPropBySpellId(frame.spellID, "rangeLimit"))
 
@@ -1801,10 +1991,17 @@ function HomeCheck:setTimerColor(frame)
 
         frame.targetFontString:SetText("Test")        
 
-        if frame.timerFontString:GetText() == "R" then
-            frame.timerFontString:SetTextColor(0, 1, 0, 1) -- R ist GRÜN
+        if frame.testDead then
+            -- test mode preview of a dead player (skull position, red timer)
+            frame.timerFontString:SetTextColor(1, 0, 0, 1)
+            self:ShowSkull(frame, spellIconPath)
         else
-            frame.timerFontString:SetTextColor(0.9, 0.7, 0, 1) -- Zahlen sind GELB
+            self:HideSkull(frame)
+            if frame.timerFontString:GetText() == "R" then
+                frame.timerFontString:SetTextColor(0, 1, 0, 1) -- R ist GRÜN
+            else
+                frame.timerFontString:SetTextColor(0.9, 0.7, 0, 1) -- Zahlen sind GELB
+            end
         end
         return
     end
@@ -1817,16 +2014,19 @@ function HomeCheck:setTimerColor(frame)
     if frame.timerColorState == state then
         return
     end
+    -- died or came back without a combat log event (revive, release ...): grey bar and
+    -- position change together with the skull, not up to 1.5 sec later
+    local deadChanged = frame.timerColorState ~= nil and (frame.timerColorState == "dead") ~= isDead
     frame.timerColorState = state
 
-    local skullIcon = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8"
     local _, _, spellIconPath = GetSpellInfo(frame.spellID)
 
     if isDead then
 
         frame.timerFontString:SetTextColor(1, 0, 0, 1)
-        frame.icon:SetTexture(skullIcon)
+        self:ShowSkull(frame, spellIconPath)
     else
+        self:HideSkull(frame)
 
         if frame.CDLeft <= 0 then
             frame.timerFontString:SetTextColor(0, 1, 0, 1)
@@ -1838,6 +2038,12 @@ function HomeCheck:setTimerColor(frame)
         if spellIconPath then
             frame.icon:SetTexture(spellIconPath)
         end
+    end
+
+    if deadChanged then
+        self:setBarColor(frame)
+        -- new order after the current update round (not while the ticker walks the list)
+        self.sortPending = true
     end
 end
 
@@ -1959,6 +2165,9 @@ function HomeCheck:applyGroupSettings(frame, groupIndex)
     groupIndex = groupIndex or self:getSpellGroup(frame.spellID)
 
     frame:SetParent(self:getGroup(groupIndex))
+    -- new window or new sizes: place the bar and its skull again
+    frame.posY, frame.posGroup = nil, nil
+    frame.skullOffsetShown, frame.skullSizeShown, frame.timerColorState = nil, nil, nil
 
     self:setFrameHeight(frame, self:getIProp(groupIndex, "iconSize"))
     frame:SetWidth(self:getIProp(groupIndex, "frameWidth"))
@@ -2010,6 +2219,156 @@ function HomeCheck:IsUnitDead(name)
     return dead
 end
 
+-- false only when we know the player's class and the spell belongs to another class
+-- Diagnosis: blocked wrong reports are kept in the saved variables
+-- (WTF\Account\<account>\SavedVariables\HomeCheck.lua, "wrongReports"), newest last, at most 300.
+function HomeCheck:RecordWrongReport(reason, spellID, caster, target)
+    local global = self.db and self.db.global
+    if not global then
+        return
+    end
+    global.wrongReports = global.wrongReports or {}
+    local log = global.wrongReports
+    local _, casterClass = UnitClass(caster or "")
+    local source
+    if srcKind == "log" then
+        source = string.format("combat log %s: %s -> %s, spell ID %s '%s'", tostring(srcA), tostring(srcB), tostring(srcC), tostring(srcD), tostring(srcE))
+    elseif srcKind == "comm" then
+        source = string.format("addon message %s from %s: %s", tostring(srcA), tostring(srcB), tostring(srcC))
+    else
+        source = "other"
+    end
+    log[#log + 1] = string.format("%s | v%s | %s | %s (%s) | %s (%s) -> %s | %s",
+        date("%Y-%m-%d %H:%M:%S"), GetAddOnMetadata("HomeCheck", "Version") or "?", reason,
+        tostring(spellID and GetSpellInfo(spellID)), tostring(spellID), tostring(caster), tostring(casterClass),
+        tostring(target), source)
+    while #log > 300 do
+        table.remove(log, 1)
+    end
+end
+
+function HomeCheck:PlayerClassMatches(playerName, spellID)
+    local spell = spellID and self.spells[spellID]
+    if not spell or not spell.class or not playerName then
+        return true
+    end
+    local _, playerClass = UnitClass(playerName)
+    return not playerClass or playerClass == spell.class
+end
+
+-- true when "caster used spellID on target" is the exact reverse of a cast from our own
+-- combat log within the last `window` seconds (target used it on caster)
+function HomeCheck:IsReversedReport(spellID, caster, target, window)
+    if not spellID or not caster or not target or caster == target then
+        return false
+    end
+    local seen = recentTargetedCasts[spellID .. ":" .. target .. ":" .. caster]
+    return seen ~= nil and GetTime() - seen <= window
+end
+
+-- dead for colours, skull and sorting: real players by IsUnitDead, test bars by their preview flag
+function HomeCheck:IsFrameDead(frame)
+    if frame.testMode then
+        return frame.testDead and true or false
+    end
+    return self:IsUnitDead(frame.playerName)
+end
+
+local SKULL_TEXTURE = "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8"
+
+-- hides / shows the spell icon under a skull that sits on it
+local function setIconHidden(frame, hidden)
+    if (frame.iconHidden or false) ~= hidden then
+        frame.iconHidden = hidden
+        frame.icon:SetAlpha(hidden and 0 or 1)
+    end
+end
+
+-- Skull of a dead player. Frame settings:
+--   skullShow    on / off (off: the spell icon stays, grey bar and red timer still show the death)
+--   skullSize    size compared to the icon (1 = icon size)
+--   skullOffset  0 = on the spell icon and hiding it; other values = moved that many pixels
+--                (positive = to the right over the bar, negative = to the left), spell icon visible
+-- The default (on, 100 %, 0) is exactly the old look: the skull replaces the icon texture.
+function HomeCheck:ShowSkull(frame, spellIconPath)
+    local spellID = frame.spellID
+    if not self:getIPropBySpellId(spellID, "skullShow") then
+        self:HideSkull(frame)
+        if spellIconPath then
+            frame.icon:SetTexture(spellIconPath)
+        end
+        return
+    end
+    local offset = self:getIPropBySpellId(spellID, "skullOffset") or 0
+    local scale = self:getIPropBySpellId(spellID, "skullSize") or 1
+    if offset == 0 and scale > 0.999 and scale < 1.001 then
+        self:HideSkull(frame)
+        frame.icon:SetTexture(SKULL_TEXTURE)
+        return
+    end
+    if spellIconPath then
+        frame.icon:SetTexture(spellIconPath)
+    end
+    -- on the icon (offset 0) the skull still hides the spell icon, moved away the icon shows
+    setIconHidden(frame, offset == 0)
+    local size = (self:getIPropBySpellId(spellID, "iconSize") or 14) * scale
+    if frame.skullOffsetShown == offset and frame.skullSizeShown == size then
+        return
+    end
+    if not frame.skullOverlay then
+        -- own small frame above the bar, so the skull can also sit on top of the bar
+        frame.skullOverlay = CreateFrame("Frame", nil, frame)
+        local texture = frame.skullOverlay:CreateTexture(nil, "OVERLAY")
+        texture:SetTexture(SKULL_TEXTURE)
+        texture:SetAllPoints(frame.skullOverlay)
+    end
+    local overlay = frame.skullOverlay
+    overlay:SetFrameLevel(frame:GetFrameLevel() + 4)
+    overlay:SetWidth(size)
+    overlay:SetHeight(size)
+    overlay:ClearAllPoints()
+    -- centred on the icon, then moved left / right
+    overlay:SetPoint("CENTER", frame.icon, "CENTER", offset, 0)
+    overlay:Show()
+    frame.skullOffsetShown, frame.skullSizeShown = offset, size
+end
+
+function HomeCheck:HideSkull(frame)
+    if frame.skullOverlay then
+        frame.skullOverlay:Hide()
+    end
+    setIconHidden(frame, false)
+    frame.skullOffsetShown, frame.skullSizeShown = nil, nil
+end
+
+-- re-applies skull and grey bar after a change in the "Dead players" settings
+function HomeCheck:RefreshDeadVisuals(groupIndex)
+    for j = 1, #self.groups do
+        if j == groupIndex or self.db.profile[j].inherit == groupIndex then
+            for k = 1, #self.groups[j].CooldownFrames do
+                local frame = self.groups[j].CooldownFrames[k]
+                frame.timerColorState, frame.barColorState = nil, nil
+                frame.skullOffsetShown = nil
+                self:setTimerColor(frame)
+                self:setBarColor(frame)
+            end
+        end
+    end
+end
+
+-- bars of one player (after his death): colours and skull now instead of with the next refresh
+function HomeCheck:RefreshUnitVisuals(playerName)
+    for i = 1, #self.groups do
+        local frames = self.groups[i].CooldownFrames
+        for j = 1, #frames do
+            if frames[j].playerName == playerName then
+                self:setTimerColor(frames[j])
+                self:setBarColor(frames[j])
+            end
+        end
+    end
+end
+
 -- forget the cached state of one player (death / resurrection seen in the combat log)
 function HomeCheck:ForgetUnitState(name)
     if name then
@@ -2044,29 +2403,34 @@ function HomeCheck:UnitInRange(unit, limit)
 end
 
 function HomeCheck:updateCooldownBarProgress(frame)
-    local pct = frame.CDLeft / frame.CD
-    if self:getIPropBySpellId(frame.spellID, "invertColors") then
-        if pct ~= 0 then
-            if not frame.bar.active:IsShown() then
-                frame.bar.active:Show()
-                frame.bar.inactive:SetPoint("LEFT", frame.bar.active, "RIGHT")
-            end
-            frame.bar.active:SetWidth((self:getIPropBySpellId(frame.spellID, "frameWidth") - self:getIPropBySpellId(frame.spellID, "iconSize")) * pct)
-        elseif frame.bar.active:IsShown() then
-            frame.bar.active:Hide()
-            frame.bar.inactive:SetPoint("LEFT", frame.icon, "RIGHT")
-        end
+    -- part of the bar that the coloured texture covers
+    local fraction
+    if frame.deadFull then
+        -- dead and "Show cooldown while dead" off: the whole bar stays grey
+        fraction = 1
+    elseif self:getIPropBySpellId(frame.spellID, "invertColors") then
+        fraction = frame.CDLeft / frame.CD
     else
-        if pct ~= 1 then
-            if not frame.bar.active:IsShown() then
-                frame.bar.active:Show()
-                frame.bar.inactive:SetPoint("LEFT", frame.bar.active, "RIGHT")
-            end
-            frame.bar.active:SetWidth((self:getIPropBySpellId(frame.spellID, "frameWidth") - self:getIPropBySpellId(frame.spellID, "iconSize")) * (1 - pct))
-        elseif frame.bar.active:IsShown() then
-            frame.bar.active:Hide()
-            frame.bar.inactive:SetPoint("LEFT", frame.icon, "RIGHT")
+        fraction = 1 - frame.CDLeft / frame.CD
+    end
+
+    local active = frame.bar.active
+    if fraction ~= 0 then
+        if not active:IsShown() then
+            active:Show()
+            frame.bar.inactive:SetPoint("LEFT", active, "RIGHT")
         end
+        local width = (self:getIPropBySpellId(frame.spellID, "frameWidth") - self:getIPropBySpellId(frame.spellID, "iconSize")) * fraction
+        local last = frame.barWidth
+        -- long cooldowns grow less than half a pixel per second: only redraw when it can be seen
+        if last ~= width and (not last or fraction == 1 or last - width >= 0.5 or width - last >= 0.5) then
+            active:SetWidth(width)
+            frame.barWidth = width
+        end
+    elseif active:IsShown() then
+        active:Hide()
+        frame.bar.inactive:SetPoint("LEFT", frame.icon, "RIGHT")
+        frame.barWidth = nil
     end
 end
 
@@ -2205,6 +2569,20 @@ function HomeCheck:setTestMode(enable)
                 end
             end
         end
+        -- preview of dead players: every 4th test bar of a window shows the dead look
+        -- (skull position, grey bar and sorting from the "Dead players" settings)
+        for i = 1, #self.groups do
+            local frames = self.groups[i].CooldownFrames
+            for j = 1, #frames do
+                if frames[j].testMode and j % 4 == 2 then
+                    frames[j].testDead = true
+                    frames[j].timerColorState, frames[j].barColorState = nil, nil
+                    self:setTimerColor(frames[j])
+                    self:setBarColor(frames[j])
+                end
+            end
+        end
+        self:sortFrames()
     else
 
         self:removeCooldownFrames(nil, nil, nil, nil, nil, true)
